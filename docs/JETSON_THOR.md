@@ -78,16 +78,25 @@ streamed from NVMe.
 
 The community rows for these runs (the `community-1` JSON upstream collects) are:
 
-| Row | commit of the engine that ran it |
+| Row | build it ran on |
 | --- | --- |
 | `docs/community/runs/qwen3.8-flash-next/47229f2e9f99.json` (IQ1_S) | `8b42c05aa` |
-| `docs/community/runs/qwen3.8-flash-next/ddd7e9ff247d.json` (IQ3_XXS) | `8b42c05aa` |
-| `docs/community/runs/qwen4-35b-a3b/358bc793bf0a.json` (NVFP4) | `8b42c05aa` |
+| `docs/community/runs/qwen3.8-flash-next/ddd7e9ff247d.json` (IQ3_XXS) | with `132062ac5` |
+| `docs/community/runs/qwen4-35b-a3b/358bc793bf0a.json` (NVFP4) | with `132062ac5` |
 | `docs/community/runs/qwen3.6-35b-a3b/dca9665819fb.json` (NVFP4) | `8b42c05aa` |
-| `docs/community/runs/inkling-2-mini/d374082f905c.json` (NVFP4) | `8b42c05aa` |
+| `docs/community/runs/inkling-2-mini/d374082f905c.json` (NVFP4) | with `132062ac5` |
 
-Each records `cpu = 14x Arm 0x41:0xd83, 14 cores` (the topology fix), `ram_gib = 123`, `ram_gbps = 128.6`, and
-`gpus = [{name: Thor, vram_gib: 123, power_w: 130, h2d_gbps: 111.3}]`.
+The three rows whose engine carries the core-topology fix name `132062ac5`, the fix, rather than one exact build: the
+fork's own record cites the nearest pushed commit of the time (`3aa6651022` in the pre-rebase history, which does not
+carry the fix), so the binary those three ran was a local build between the two. Re-running them names the build exactly.
+
+Each row records its own machine figures: `ram_gib = 123` and a `gpus` entry of `Thor, 123 GiB, 130 W`, with
+`h2d_gbps` 111.3 to 125.4. Three rows (`ddd7e9ff247d`, `358bc793bf0a`, `d374082f905c`) ran on a build with the
+core-topology fix and record `cpu = 14x Arm 0x41:0xd83, 14 cores` with `ram_gbps` 99.9 to 129.0. The other two
+(`47229f2e9f99` IQ1_S, `dca9665819fb` Qwen3.6-35B-A3B) ran on a build without it, which saw the pool as one core:
+`cpu = 14x Arm 0x41:0xd83, 1 core`, `ram_gbps = 23.9`. Those two cells are one-core-pool numbers: they should be
+re-run on a build with the fix before being quoted beside the others, and the 198.4 / 111.1 Qwen3.6-35B-A3B cells
+in the README and above are read with that in mind.
 
 ![Every model measured on this Thor](images/thor-basalt-speeds.png)
 
