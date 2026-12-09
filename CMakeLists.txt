@@ -2282,6 +2282,13 @@ target_include_directories(chunk_plan_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/i
 target_link_libraries(chunk_plan_test PRIVATE warnings)
 basalt_cpu_test(NAME chunk_plan_test COMMAND chunk_plan_test)
 set_tests_properties(chunk_plan_test PROPERTIES TIMEOUT 60)
+# the MXFP8 block scale applied to a raw MMA dot: the byte as a power of two and a scaled add that keeps the
+# exponent sum out of fp32's range at both ends (no GPU)
+add_executable(mxfp8_scale_test tests/prefill/mxfp8_scale_test.cpp)
+target_include_directories(mxfp8_scale_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(mxfp8_scale_test PRIVATE warnings)
+basalt_cpu_test(NAME mxfp8_scale_test COMMAND mxfp8_scale_test)
+set_tests_properties(mxfp8_scale_test PROPERTIES TIMEOUT 60)
 
 # basalt-probe's suggested values: the worker pick, the balance share and the suggestion lines (CPU only)
 add_executable(probe_derive_test tests/program/probe_derive_test.cpp)

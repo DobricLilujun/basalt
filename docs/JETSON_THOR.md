@@ -35,28 +35,36 @@ why the port is small.
    `src/prefill/fp8_gemm.cu`, `src/prefill/moe_mxfp8.cu`, `src/prefill/fp4_dense.cu`, `src/prefill/moe_fp4.cu`).
    `ptxas` for `.target sm_110a` rejects `mma.sync.aligned.kind::mxf8f6f4.block_scale...` and
    `...mxf4nvf4.block_scale...` — those are SM120/SM121 instructions. The added path keeps the same math with what
-   `sm_110a` does have: `mma.sync...m16n8k32...e4m3` for FP8 (the FP8 sites here all use unit `ue8m0` scale, so it is
-   the identical dot product), and `cvt.rn.f16x2.e2m1x2` + `mma.sync...m16n8k16...f16` per K=16 slice for NVFP4,
-   with the `ue8m0`/`ue4m3` scales applied in FP32. Parity is checked, not assumed (see the tests below).
-   Nothing under `__CUDA_ARCH__ >= 1200` changed.
+   `sm_110a` does have: `mma.sync...m16n8k32...e4m3` for FP8 (the `fp8_gemm` and `fp8_tma` sites there carry unit
+   scales, so that is the identical dot product; `moe_mxfp8` scales each 32-value block itself), and
+   `cvt.rn.f16x2.e2m1x2` + `mma.sync...m16n8k16...f16` per K=16 slice for NVFP4, with the block scales applied as an
+   exponent sum onto the accumulated dot (`mxfp8::scale_acc`, whose ends are pinned by `mxfp8_scale_test`). Parity is
+   checked, not assumed (see the tests below). Nothing under `__CUDA_ARCH__ >= 1200` changed.
 3. **`src/platform/cpu.cpp`** — a physical core is taken from `topology/thread_siblings_list` when it can be read.
    Tegra numbers `core_id` per cluster, so all 14 cores report `core_id=0` and the pool was built as "1 core".
 
 ## Does it produce the right numbers?
 
-`ctest` on this Thor, `cmake -DBUILD_TESTING=ON` with the arch above: **13 run, 13 passed, 0 failed**.
+`ctest` on this Thor, `cmake -DBUILD_TESTING=ON` with the arch above: **13 run, 13 passed, 0 failed**. What each pass
+actually covers is not uniform:
 
 | Test | Result | What it pins down |
 | --- | --- | --- |
 | `fp8_a8_gemm_test`, `fp8_gemm_test` | Passed | the FP8 block-scale substitution |
 | `moe_mxfp8_test` | Passed | the `ue8m0` scale application in the MoE MXFP8 path |
 | `fp4_dense_tma_test`, `moe_fp4_tma_test`, `prefill_fp4_test` | Passed | the NVFP4 emulation, dense and MoE, incl. TMA |
-| `hy4flash_kernels_parity`, `gemma4_kernels_parity` | Passed | two model families' CUDA kernels |
+| `gemma4_kernels_parity` | Passed | that family's CUDA kernels |
+| `hy4flash_kernels_parity` | Passed | its expert-tier kernels only: the suite takes a `compute capability < 12` branch and returns before the main-card checks (attention, routing, FP8), so that pass is not Hy4 main-card parity on Thor |
 | `inkling2_kv_nvfp4_parity`, `inkling2_dflash2_parity`, `inkling2_prompt_parity` | Passed | Inkling KV, its DSpark drafter, its prompt path |
 | `platform_memory_test`, `platform_cpu_test` | Passed | unified-memory sizing; the Arm core count |
 
+`fp4_dense_tma_test` is a tolerance suite, not a bitwise one: it holds the plain and added products within 1e-5 of the
+double reference and the swiglu and quantizer steps within their own bounds, and compares rows bitwise only at 1, 1000
+and 1100 tokens. A pass there says the emulation is within tolerance, not that it matches the SM120 path bit for bit.
+
 `hc_fp8_mix_ref_parity` exits 77 (skipped: it asks for a fixture this tree does not carry here). The full suite
-beyond those 13 was not run on this branch.
+beyond those 13 was not run on this branch. `mxfp8_scale_test` runs on the host and pins the scaled add the `sm_110`
+substitution uses; it has not been run on the card, and the device side of that change is untested there.
 
 ## Measured speed — the same protocol upstream publishes (`community-1`)
 
@@ -102,14 +110,17 @@ in the README and above are read with that in mind.
 
 ## `sm_110` NVFP4 prefill optimization (3.9x–10.7x)
 
-Hardware probe on this Thor (`sm_110a`, CUDA 13.0.48):
+Hardware probe on this Thor (`sm_110a`, CUDA 13.0.48); the TFLOPS and the error below are what that probe reports for
+itself, not an engine measurement:
 - `cublasGemmEx` BF16 (4096³): **161.6 TFLOPS**
-- `cublasLt` native `tcgen05` block-scaled NVFP4 (`CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3`, 2048×4096×4096): **635.1 TFLOPS** (0.000e+00 max error vs CPU double reference; matches `nvfp4p::scale_index` 128×4 swizzle natively)
+- `cublasLt` native `tcgen05` block-scaled NVFP4 (`CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3`, 2048×4096×4096): **635.1 TFLOPS** (its own check against a CPU double reference reports 0.000e+00; matches `nvfp4p::scale_index` 128×4 swizzle natively)
 
 Two `sm_110`-only fast paths were added (zero changes to `sm_120`/`sm_121`):
-1. **`src/prefill/fp4_dense.cu`**: dispatches `cublasLt` native `VEC16_UE4M3` NVFP4 when `cc == 110` (`fp4_dense_tma_test` passes bitwise across chunk lengths; toggle with `BASALT_THOR_NO_CUBLASLT_FP4=1`).
-2. **`src/models/qwen4exp/prefill/` & `src/models/inkling2/prompt.cpp`**: routes NVFP4 MoE prefill to `sm_110`'s native hardware INT8 `MMQ` path instead of software-emulated `moe_fp4` (`512`-token chunk greedy parity verified 16/16 identical tokens; 5/5 ctests pass; toggle with `BASALT_THOR_MOE_MODE=fp4`).
+1. **`src/prefill/fp4_dense.cu`**: dispatches `cublasLt` native `VEC16_UE4M3` NVFP4 when `cc == 110` (inside `fp4_dense_tma_test`'s tolerances; toggle with `BASALT_THOR_NO_CUBLASLT_FP4=1`).
+2. **`src/models/qwen4exp/prefill/` & `src/models/inkling2/prompt.cpp`**: routes NVFP4 MoE prefill to `sm_110`'s native hardware INT8 `MMQ` path instead of software-emulated `moe_fp4` (a 512-token chunk gave the same 16/16 greedy tokens both ways; 5/5 ctests pass; toggle with `BASALT_THOR_MOE_MODE=fp4`).
 
+The table is one run of each side of the same toggle -- same machine, same pack, same workload, the gate off then on --
+so it does isolate the fast path, but it is not an ABBA pair and carries no spread:
 | Model | Before 16K | After 16K | Speedup | Before 64K | After 64K | Speedup | 512-tok greedy parity |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
 | Qwen4-35B-A3B NVFP4 | 643.9 | **2,527.0** | **3.92x** | 695.5 | **2,609.0** | **3.75x** | 16/16 identical |

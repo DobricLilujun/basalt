@@ -4,12 +4,39 @@
 // place from each expert's blob); activations are rounded per 32-value block to E4M3 codes + UE8M0 scales.
 #pragma once
 
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
+
+#if defined(__CUDACC__)
+#define MXFP8_HD __host__ __device__
+#else
+#define MXFP8_HD
+#endif
 
 namespace basalt::prefill::mxfp8 {
 
 constexpr int kBlockTokens = 128;
+
+/// A UE8M0 scale byte as a power of two: the byte b stands for 2^(b-127); 0xFF names no scale, which `kScaleNone`
+/// marks so that it is never read as a shift count.
+constexpr int kScaleNone = 0x7fffffff;
+MXFP8_HD constexpr int ue8m0_pow2(unsigned byte) {
+    const unsigned b = byte & 0xFFu;
+    return b == 0xFFu ? kScaleNone : (int) b - 127;
+}
+
+/// `acc + d * 2^(ea + eb)`. The two scales are never multiplied into one number first: their product overflows where
+/// the scaled value is finite (2^64 by 2^64 against a raw dot near 2^-13) and flushes to zero where the scaled value
+/// is subnormal, so the exponents are summed and applied to `d` in one scaling step.
+MXFP8_HD inline float scale_acc(float acc, float d, int ea, int eb) {
+    if (ea == kScaleNone || eb == kScaleNone || d == 0.0f) return acc;
+#if defined(__CUDA_ARCH__)
+    return acc + ldexpf(d, ea + eb);
+#else
+    return acc + std::ldexp(d, ea + eb);
+#endif
+}
 
 /// Bytes of activation planes for `rows` rows of `cols` values (cols a multiple of 128): E4M3 codes [rows][cols],
 /// then UE8M0 block scales [rows][cols / 32] (padded to 16 bytes).

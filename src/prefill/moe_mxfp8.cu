@@ -64,18 +64,14 @@ __device__ __forceinline__ void mma_mxfp8(float* c, const unsigned* a, unsigned 
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
     const int lane = threadIdx.x & 31;
     const int g = lane >> 2, t = lane & 3;
-    auto ue8m0 = [](unsigned w) -> float {
-        const unsigned e = (w >> (KS * 8)) & 0xFFu;
-        return e == 0u ? __uint_as_float(0x00400000u) : (e == 0xFFu ? 0.0f : __uint_as_float(e << 23));
-    };
-    const float sa0 = ue8m0(__shfl_sync(0xffffffffu, sfa, (g << 2) | 0));
-    const float sa1 = ue8m0(__shfl_sync(0xffffffffu, sfa, (g << 2) | 1));
-    const float sb0 = ue8m0(__shfl_sync(0xffffffffu, sfb, (2 * t) << 2));
-    const float sb1 = ue8m0(__shfl_sync(0xffffffffu, sfb, (2 * t + 1) << 2));
-    c[0] += d0 * (sa0 * sb0);
-    c[1] += d1 * (sa0 * sb1);
-    c[2] += d2 * (sa1 * sb0);
-    c[3] += d3 * (sa1 * sb1);
+    const int ea0 = ue8m0_pow2(__shfl_sync(0xffffffffu, sfa, (g << 2) | 0) >> (KS * 8));
+    const int ea1 = ue8m0_pow2(__shfl_sync(0xffffffffu, sfa, (g << 2) | 1) >> (KS * 8));
+    const int eb0 = ue8m0_pow2(__shfl_sync(0xffffffffu, sfb, (2 * t) << 2) >> (KS * 8));
+    const int eb1 = ue8m0_pow2(__shfl_sync(0xffffffffu, sfb, (2 * t + 1) << 2) >> (KS * 8));
+    c[0] = scale_acc(c[0], d0, ea0, eb0);
+    c[1] = scale_acc(c[1], d1, ea0, eb1);
+    c[2] = scale_acc(c[2], d2, ea1, eb0);
+    c[3] = scale_acc(c[3], d3, ea1, eb1);
 #else
     constexpr unsigned short kBid = (unsigned short) KS;
     constexpr unsigned short kTid = 0;
