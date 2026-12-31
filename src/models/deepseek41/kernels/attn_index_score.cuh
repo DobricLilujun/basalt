@@ -151,6 +151,12 @@ __device__ __forceinline__ void cp_wait() {
 // sfa / sfb carry the step's two UE8M0 scale bytes in bits [15:0].
 __device__ __forceinline__ void mma16864_mxfp4(float c[4], const uint32_t a[4], uint32_t b0, uint32_t b1,
                                                uint32_t sfa, uint32_t sfb) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 1200
+    // sm_110 (Jetson AGX Thor) has no e2m1 MMA and no scale_vec layout that could stand in for this one, and this
+    // kernel has no non-tensor-core sibling to fall back to. The body stays empty so the file still builds for the
+    // card; the launchers in attn_index_batch.cuh refuse to run it there, so the indexer never sees these scores.
+    (void)c; (void)a; (void)b0; (void)b1; (void)sfa; (void)sfb;
+#else
     constexpr uint16_t kId = 0;
     asm volatile(
         "mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::2X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue8m0 "
@@ -158,6 +164,7 @@ __device__ __forceinline__ void mma16864_mxfp4(float c[4], const uint32_t a[4], 
         : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1),
           "r"(sfa), "h"(kId), "h"(kId), "r"(sfb), "h"(kId), "h"(kId));
+#endif
 }
 
 // Pack 8 scaled floats into 8 consecutive E2M1 nibbles (even index in the low nibble, matching cache_rows.cuh).

@@ -299,9 +299,23 @@ int device_sms() {
     return 128;
 }
 
+// The indexer scores are computed by the MXFP4 tensor-core kernels below and have no non-tensor-core sibling: a card
+// without the block-scaled e2m1 MMA (sm_110, Jetson AGX Thor) must be told so rather than scored wrong.
+void tc_indexer_here() {
+    static const bool here = [] {
+        int dev = 0, major = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess) return true;
+        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) return true;
+        return major >= 12;
+    }();
+    if (!here)
+        basalt::throw_runtime("deepseek41: the indexer's MXFP4 scores need a block-scaled e2m1 MMA, which this card (sm_110) does not have");
+}
+
 template <int kTok>
 void launch_idx_score_tc(dim3 g, cudaStream_t s, const float* iq, const float* iw, const int32_t* pos, int n_tokens,
                          const uint8_t* ik, int n_comp, int ratio, float w_scale, float* scores) {
+    tc_indexer_here();
     constexpr size_t kSmem = tc_smem_bytes<kTok>();
     static_assert(kSmem <= 49152, "MXFP4 indexer smem fits in default 48 KB dynamic shared memory");
     idx_score_tc_kernel<kTok><<<g, kTok * 64, kSmem, s>>>(iq, iw, pos, n_tokens, ik, n_comp, ratio, w_scale, scores);
@@ -309,6 +323,7 @@ void launch_idx_score_tc(dim3 g, cudaStream_t s, const float* iq, const float* i
 
 void run_level2_tc(const IndexerArgs& a, const float* iq, const float* iw, const int32_t* pos, int n_tokens,
                    float w_scale, float* scores, cudaStream_t s) {
+    tc_indexer_here();
     const int max_cand = std::min(a.n_comp, std::min(a.cand_blocks, kMaxCandBlocks) * a.block_size);
     const int n_tiles = (max_cand + kTcRows - 1) / kTcRows;
     const int target = std::max(kL2Blocks, (6 * device_sms()) / n_tokens);

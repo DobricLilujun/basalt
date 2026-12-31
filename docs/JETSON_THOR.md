@@ -217,3 +217,39 @@ and **≥ 95 GiB** if you want Hy4's experts resident instead of streamed.
 Community rows for this machine are the five JSONs listed under the measured table, in
 `docs/community/runs/qwen3.8-flash-next/` (IQ1_S, IQ3_XXS), `docs/community/runs/qwen4-35b-a3b/`,
 `docs/community/runs/qwen3.6-35b-a3b/` and `docs/community/runs/inkling-2-mini/`.
+
+## What upstream v0.12.0 brought to `sm_110`, and where it stands on this board
+
+`thor/sm110-upstream` merges `upstream/main` (v0.7.1 → v0.12.0: four new model families, the `CMakeLists` split into
+`cmake/*.cmake`, the STQ-Trellis prompt paths, the Responses API). Everything below was measured on this Thor with
+`-DBASALT_MODELS=all -DCMAKE_CUDA_ARCHITECTURES=110 -DBUILD_TESTING=ON`: **1,901 targets, the default model list
+building clean**, and `ctest` run over the 97 tests of the families the merge added.
+
+Three sites in the new code had to be brought to `sm_110`, because they ask for MMA the card does not have:
+
+| file | what it asked for | what this branch does on `sm_110` |
+| --- | --- | --- |
+| `src/models/mistral5/kernels/sdsa_scores.cuh` | `kind::mxf8f6f4.block_scale...e4m3.e4m3...ue8m0` with both scales the unit 2^0 | the plain `m16n8k32` e4m3 MMA (the same substitution as `prefill/fp8_gemm.cu`) — `mistral5_sdsa_parity`'s indexer line passes: `idx_scores fp64 parity: max_abs=1.830e-07 max_rel=1.789e-05` |
+| `src/models/mistral5/kernels/bench_mma_peak.cu` | a probe whose only subject is the block-scaled W4A8 MMA's rate | prints `not available on sm_110` instead of measuring something else |
+| `src/models/deepseek41/kernels/attn_index_score.cuh` + `attn_index_batch.cuh` | `kind::mxf4nvf4...e2m1.e2m1`, with no non-tensor-core sibling in that kernel | the kernel is not instantiated, and the launcher throws `deepseek41: the indexer's MXFP4 scores need a block-scaled e2m1 MMA, which this card (sm_110) does not have` — `ds41_attn_index_parity` and `ds41_prefill_index_parity` end on exactly that line |
+
+Where each added family stands on this board (`ctest -R 'ds41|deepseek|ernie|glm5|muse|mistral|gemma4'`, 97 tests):
+
+| family | result on Thor | the misses, and what they are |
+| --- | --- | --- |
+| DeepSeek V4.1 (`deepseek41`) | 19 passed | 2 abort on the MXFP4 indexer refusal above; that path needs `sm_120` |
+| ERNIE-5.5-Flash (`ernie55`) | 5 passed | — |
+| Gemma 4 (`gemma4`) | 4 passed (kernels, experts, vision, native experts) | 1 skipped: no pack |
+| GLM-5.3-Flash (`glm5next`) | 5 passed (adapter, pack, cache, prompt MoE) | 4 exit on their own `SKIP: no sm_120 device` guard (the harness counts a skip as a failure) |
+| Mistral 5 Nano (`mistral5`) | 23 passed (kernels, vision, plans, residency) | `mistral5_sdsa_parity`: the whole-row sparse-attention stage is the SM120 pipeline (`sdsa_attend_tc.cuh`), and its `sdsa_attend` checks miss vs FP64 here (max_rel ~8e-2); 1 two-card test, 4 skipped multi-card |
+| Muse Glimmer (`museglimmer`) | 17 passed — including `museglimmer_mx8_parity` (bitwise, which is what verifies the `mx8_dense` substitution) and `museglimmer_stq_dense_parity` | 5 exit for want of a pack; `museglimmer_stq_prompt_parity` passes its accuracy-vs-CPU lines (`[mxfp8] ... worst agg_rel=0.039`) but fails the `[mxfp8]` chunk-split bitwise-invariance checks (`bad M=1`) |
+
+Two things worth carrying forward. The STQ-Trellis prompt path is the one `sm_110` route this branch does **not**
+trust yet: it reads right against a CPU reference but is not yet bit-stable across chunk splits, so a Hy4
+[STQ pack](https://huggingface.co/florian862-art/Hy4-flash-STQ-Basalt) on a Thor is not recommended while
+`museglimmer_stq_prompt_parity` fails — the [NVFP4 and hybrid packs](thor-hy4-run.md) are. And the families that ask
+for `e2m1` operands (DeepSeek's indexer, Mistral's whole-row SDSA stage, Muse Glimmer's W4A4 attention) are the ones
+`sm_110` cannot substitute at all: there `sm_120` is a real requirement, not a tuning choice.
+
+The Hy4-flash measurement run on this branch, with the pack tiers and the `sm_110` prompt-MoE rule it found, is in
+[thor-hy4-run](thor-hy4-run.md).
