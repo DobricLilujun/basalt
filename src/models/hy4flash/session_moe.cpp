@@ -1,6 +1,9 @@
 // src/models/hy4flash/session_moe.cpp - Session FFN and MoE: tier opening, the MoE head and tail, replayed and batched layers, and the fp4 checks.
 #include "models/hy4flash/session_internal.hpp"
 
+#include <cstdlib>
+#include <cstring>
+
 namespace basalt::models::hy4flash {
 
 bool Session::ffn(int l, int R, std::string& err, bool fuse_tail) {
@@ -429,8 +432,27 @@ bool Session::fp4_bufs_fit(int R) const {
     return out_b + a4h_b <= pair_rows_bytes_ || (out_b <= pair_rows_bytes_ && a4h_b <= gu_bytes_);
 }
 
+// The block-scaled FP4 prompt products need the warp-level kind::mxf4nvf4 MMA. sm_110 (Jetson AGX Thor) does not have it,
+// and there moe_fp4 pays for the substitution (E2M1 pairs to FP16, the dot product on the FP16 MMAs) with more than the
+// experts' own rows are worth: MMQ's hardware INT8 tensor cores read the same NVFP4 blobs faster. BASALT_THOR_MOE_MODE=fp4
+// asks for the FP4 path anyway, to compare the two.
+static bool fp4_prompt_here() {
+    static const bool here = [] {
+        if (const char* m = std::getenv("BASALT_THOR_MOE_MODE")) {
+            if (std::strcmp(m, "fp4") == 0) return true;
+            if (std::strcmp(m, "mmq") == 0) return false;
+        }
+        int dev = 0, major = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess) return true;
+        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) return true;
+        return major != 11;
+    }();
+    return here;
+}
+
 bool Session::layer_fp4_prompt(int l, int R) const {
     if (R < kFp4MinRows || !fp4_bounds_ || !fp4_blobs_[0] || !h_fp4_blobs_[0] || !tier_ || g_.n_expert > 512) return false;
+    if (!fp4_prompt_here()) return false;   // sm_110: MMQ's INT8 tensor cores beat the emulated block-scaled FP4 MMA
     const int tl = l - tier_lo_c_;
     if (tier_->share_for(tl)) return false;
     const ExpertLayer& el = m_.pack().experts[(size_t) l];
