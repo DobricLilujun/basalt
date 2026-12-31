@@ -178,3 +178,17 @@ cuBLASLt epilogue (`fp4_dense_tma_test` passes), and `qwen4exp`'s pinned cuBLASL
 substitutions that upstream added after the port — `prefill::mx8_dense` and Hy4's STQ prompt FP8 path — carry the
 same `#if __CUDA_ARCH__ < 1200` branch as the rest, and cuBLAS is still not linked: `prefill_fp4` reaches cuBLASLt
 through `cublas_library`, whose table gained `cublasLtMatmulDescDestroy`.
+
+## The Strata tiers, in bytes, and the machine's disk for this run
+
+The SQ tiers the user's table names are Strata's own pack sizes, read off `strata-engine/Hy4-Flash-Strata` while
+bringing its SQ-64 pack back to this machine for the head-to-head: **SQ-64 57.8 GiB**, **SQ-96 83.4 GiB**,
+**SQ-128 105.8 GiB**, with `Hy4-Flash-Engram-Q8` a further 62.9 GiB and the vision projector 0.9 GiB (the
+122 GB directory this machine had held before the 12-29 cleanup was SQ-64 + the Engram table + vision). The
+matched comparison against Strata SQ-64, with its method and its caveats, is in
+[`JETSON_THOR.md`](JETSON_THOR.md#the-same-comparison-done-properly-one-client-both-engines-up-to-512k-2026-12-31).
+
+Space for it came from two deletions, recorded so either can be undone: `basalt-models/Qwen3.8-FN-UD-IQ1_S.basalt`
+(70 GiB — `hf download jesdga/Qwen3.8-Flash-Next-Basalt Qwen3.8-FN-UD-IQ1_S.basalt`) and the rebuildable
+`build-thor-all` folder. `basalt-models/Qwen3.8-FN-UD-IQ3_XXS.basalt` was kept on purpose: it is the model this
+endpoint served before Hy4, so the rollback path stays local.
