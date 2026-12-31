@@ -253,3 +253,34 @@ for `e2m1` operands (DeepSeek's indexer, Mistral's whole-row SDSA stage, Muse Gl
 
 The Hy4-flash measurement run on this branch, with the pack tiers and the `sm_110` prompt-MoE rule it found, is in
 [thor-hy4-run](thor-hy4-run.md).
+
+### The same comparison, done properly: one client, both engines, up to 512K (2026-12-31)
+
+The table above is protocol-mixed and stops at 16K. This one is a single client asking both engines the same
+question at the same depths — `tools/thor/hp_vs_strata.py`: the November corpus, `temperature 0`, `max_tokens 128`,
+`reasoning_effort none` (both engines accept it), streamed, TTFT to the first content or reasoning chunk, prefill
+rate = the engine's own `prompt_tokens` / TTFT, decode rate = completion tokens / (last chunk − first chunk). Every
+repeat of a cell gets its own lead-in sentence, so an engine that caches prompt prefixes cannot answer the second
+one out of its cache. One engine loaded at a time, and the runner waits for the machine's memory to come back before
+each load (it records what it actually found). Strata is its SQ-64 pack with the configuration the November campaign
+left behind (`--chunk 1024 --draft dfly2 --vram-experts-gb 40 --ram-experts-gb 48 --no-engram`, `--max-context
+524288`); basalt is the official `Hy4-flash-NVFP4.basalt` with the served settings (`--kv fp8 --spec 12 --vision
+dynamic --max-context 524288`).
+
+| prompt | basalt prefill t/s | Strata SQ-64 prefill t/s | basalt / Strata | basalt decode t/s | Strata decode t/s |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 16K (13,636 tok) | **448** | 314 | **1.43x** | 16.9 | 20.1 |
+| 128K (109,282 tok) | **473** | 302 | **1.57x** | 20.4 | 18.1 |
+| 256K (218,608 tok) | **492** | 276 | **1.78x** | 20.0 | 18.8 |
+| 512K (437,260 tok) | **494** | 235 | **2.10x** | 20.4 | 17.3 |
+
+TTFT is the honest way to see the same thing: basalt answered the 512K prompt in **886 s**, Strata in **1,860 s**.
+
+What the two runs actually saw, because it matters to the reading: basalt's pass ran with **29-35 GiB** of the pool
+free (the GPU driver holds part of the machine's memory back after an engine exits, so the second load of the day
+gets less), Strata's with **50-64 GiB** — so the gap above is the pessimistic one for basalt, not the flattering
+one. Strata does accept 512K (`--max-context 524288` loads and answers it). Two asymmetries in Strata's favour stay
+in the record: it ran `--no-engram`, so it is not doing the n-gram-table work basalt is doing with `--ple-io direct`,
+and SQ-64 is a smaller quantization than the NVFP4 pack, which normally buys speed rather than costing it.
+Decode is a tie (16.9-20.4 against 17.3-20.1): this is the one place the two engines land in the same place, and
+both are bounded by the same thing — reading experts that do not fit in the pool.
