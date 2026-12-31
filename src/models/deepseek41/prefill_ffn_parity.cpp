@@ -5,6 +5,8 @@
 // same blobs; one expert of the launch takes no rows. Without tails swiglu_split_clamped is the plain clamped SwiGLU
 // (checked against a CPU float reference). Prints microbench lines.
 #include "basalt/ggml/ggml.h"
+#include "basalt/kernels/cpu/exl3_cpu.hpp"
+#include "basalt/kernels/exl3_kernels.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
@@ -12,8 +14,12 @@
 #include "models/deepseek41/kernels/test_util.hpp"
 #include "models/deepseek41/pack.hpp"
 #include "models/deepseek41/prefill_ffn.hpp"
+#include "models/deepseek41/prefill_ffn_parity_cpu.hpp"
+#include "models/deepseek41/prefill_plan.hpp"
 #include "models/deepseek41/prompt_host.hpp"
+#include "models/deepseek41/stq_peer_prefill.hpp"
 
+#include <cublas_v2.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -29,6 +35,7 @@ using dstest::check;
 using dstest::Dev;
 namespace mmq = basalt::prefill::mmq;
 namespace kg = basalt::kernels;
+namespace kc = basalt::kernels::cpu;
 
 namespace {
 
@@ -199,6 +206,8 @@ void test_engram_dense_rows(dstest::Verdict& v, void* st) {
     v.expect(dmax < 1e-2 * big, "the tiles and the loop agree to the q8 quantization's error");
 }
 
+#include "prefill_ffn_stq_peer.inc"
+
 }  // namespace
 
 int main() {
@@ -227,6 +236,7 @@ int main() {
     for (int b = 0; b < NB; ++b) ex.push_back(make_expert(rng));
     std::vector<uint8_t> staged(stride * NB, 0);
     for (int b = 0; b < NB; ++b) std::memcpy(staged.data() + stride * b, ex[(size_t) b].blob.data(), L.bytes);
+    dstest::test_cpu_rows(v, st, H, FF, kLimit, staged.data(), stride);
     Dev<uint8_t> blobs(staged);
 
     // rows per expert (expert 2 takes none), tokens in a mixed order
@@ -570,6 +580,38 @@ int main() {
         dstest::bench_line("swiglu with tails, 16 rows", dstest::bench_stream_us([&](void* s) {
             swiglu_split_clamped(gu.p, h.p, rows, FF, kLimit, s, &tails);
         }), (double) rows * 3 * FF * 4);
+    }
+    test_stq_peer_prefill(v);
+    // Bitwise 0-ULP parity + microbench: cast_f32_to_f16 + gather_f16 vs gather_f32_to_f16 (aligned + unaligned)
+    {
+        for (int n_dim : {5120, 5123}) {
+            const int T_g = 256, R_g = 512;
+            const std::vector<float> xh = dstest::randn((size_t) T_g * (size_t) n_dim, 77 + n_dim, 1.5f);
+            std::vector<int32_t> tokh((size_t) R_g);
+            for (int r = 0; r < R_g; ++r) tokh[(size_t) r] = (r * 37 + 11) % T_g;
+            Dev<float> dx_g(xh);
+            Dev<int32_t> dtok_g(tokh);
+            Dev<uint16_t> dx_f16((size_t) T_g * (size_t) n_dim), d_ref((size_t) R_g * (size_t) n_dim),
+                d_got((size_t) R_g * (size_t) n_dim);
+            gather_f32_to_f16(dx_g.p, dtok_g.p, d_ref.p, R_g, n_dim, st);
+            cast_f32_to_f16(dx_g.p, dx_f16.p, (int64_t) T_g * (int64_t) n_dim, st);
+            gather_f16(dx_f16.p, dtok_g.p, d_got.p, R_g, n_dim, st);
+            check(cudaStreamSynchronize(st), "cast+gather_f16 sync");
+            const std::vector<uint16_t> ref_bits = d_ref.down(), got_bits = d_got.down();
+            size_t diffs = 0;
+            for (size_t i = 0; i < ref_bits.size(); ++i)
+                if (ref_bits[i] != got_bits[i]) ++diffs;
+            std::printf("cast_f32_to_f16 + gather_f16 (n=%d): %zu bitwise diffs\n", n_dim, diffs);
+            v.expect(diffs == 0, "cast_f32_to_f16 + gather_f16 is 0-ULP bitwise identical to gather_f32_to_f16");
+            if (n_dim == 5120) {
+                const double us_old = dstest::bench_stream_us(
+                    [&](void* s) { gather_f32_to_f16(dx_g.p, dtok_g.p, d_ref.p, R_g, n_dim, s); }, 100);
+                const double us_new = dstest::bench_stream_us(
+                    [&](void* s) { gather_f16(dx_f16.p, dtok_g.p, d_got.p, R_g, n_dim, s); }, 100);
+                dstest::bench_line("gather_f32_to_f16 (512x5120)", us_old, (double) R_g * n_dim * 6.0);
+                dstest::bench_line("gather_f16        (512x5120)", us_new, (double) R_g * n_dim * 4.0);
+            }
+        }
     }
     cudaStreamDestroy(st);
     std::printf(v.failures ? "FAILED\n" : "PASS\n");

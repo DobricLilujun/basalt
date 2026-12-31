@@ -19,7 +19,7 @@ Sizes are on the card. The layout, and how to build a pack: [model file](../mode
 
 ## Memory
 
-- **Context:** `--max-context`, default 8,192. The KV cache grows with it. `--kv fp16` (default), `int8` (half the VRAM), `q4_0`,
+- **Context:** `--max-context`, default 8,192. The KV cache grows with it. `--kv fp16` (default), `int8` (half the VRAM), `nvfp4`,
   `k8v4` and the experimental `k8v5` (928 bytes per cell against `int8`'s 1,056 and `k8v4`'s 816) trade precision for VRAM
   ([precision](../precision/qwen38-flash-next.md#measured-costs)).
 - **Experts:** the main card's cache holds the most routed ones, system RAM the rest, and an adaptive tier moves them as the
@@ -34,20 +34,32 @@ Sizes are on the card. The layout, and how to build a pack: [model file](../mode
 - **Cards:** `gpu` names the cards and `gpu-mode` what they do ([GPUs](../configuration/gpus.md)); one card is the default, and the
   start warns when `gpu` is unset and more are visible.
   - `peer` (up to four cards): the main card runs every layer; each peer holds experts the main card does not, computes their rows
-    in every decode window and their share of each prompt chunk, and reads a share of the layers of long prompts. A peer faster
+    in every decode window and their share of each prompt chunk, and reads a share of the layers of long prompts. Room the peer has
+    left holds copies of the main card's coldest experts, so the experts the elastic KV pushes off the main card are
+    already on the peer ([GPUs](../configuration/gpus.md#peer-mode)). A peer faster
     than the main card also takes a share of each GDN mixer and of the head. The peer run scores BF16 KLD 0.06174 against
     0.06221 on one card, top-1 91.84% against 91.80% ([wikitext KLD](../precision/quality.md#wikitext-kld)).
   - `split` (up to eight cards): the layers are cut by `gpu-share` (free VRAM by default), each card holding its layers' dense
-    weights, caches and experts; windows overlap on two cards ([GPUs](../configuration/gpus.md#split-mode)).
+    weights, caches and experts; windows overlap on two cards ([GPUs](../configuration/gpus.md#split-mode)). On a split with `--adapt-every` above 0, the server runs the adaptive round every N windows, and each card's cache swaps in the experts it uses most. The split elastic KV and its swaps are measured on Qwen4-35B-A3B only. Flash-Next runs the same code and is not measured.
+    A conversation on disk belongs to the cut that saved it (one card is a cut too): over another one its state would belong to
+    other layers, so it is not used there and the prompt is read again.
   - `tensor` is refused.
-- **Elastic KV:** with `--max-context` above 32,768 (and not with `--kv-resident`, `--vram-elastic` or `gpu-mode split`), each session
-  backs its first 32,768 cells at start. More cells come from the expert cache when a request needs them, and go back when it does
-  not. An idle conversation's KV moves to RAM after 15 s. The startup line `elastic KV: ...` shows the figures, and
+- **Elastic KV** lets a conversation grow into the expert cache and give that space back. The base is 4,096 cells
+  with slots and 32,768 for a solo session. On a layer split each card backs its own layers. With `--kv-resident`,
+  the first session keeps its fixed GPU K/V window outside any `--kv-pool` floor while the pooled index keys and shared
+  RoPE tables grow and shrink in pages with the context; the full K/V backing remains in pinned RAM. Extra slots draw
+  their GPU state, including the fixed K/V window, on first use (counted in any `--kv-pool` floor) and return it when
+  their conversation leaves VRAM. A slot can keep an idle conversation for reuse. After 15 seconds of work in other
+  slots, it can move to RAM or disk to free space for experts. A KV shortage or a cold prompt that would otherwise narrow
+  its chunk or collapse the expert cache can reclaim it earlier.
+  The startup line `elastic KV: ...` shows the figures, and
   `elastic KV: about N cells fit in the S sessions ...` gives the ceiling: the cells all sessions can hold before the expert
   cache reaches the slots a prompt chunk needs, past which a request is refused. The cells come from the VRAM free above the
   reserve (with slots, above the window graphs' room too), then from the expert cache's tail. The server's `kv` line states
   the same ceiling in GiB and tokens ([the console log](../running.md#the-console-log)), and `/v1/status` gives its current value as
-  `context.elastic_kv_ceiling` (null without elastic KV), so a client can compact a conversation first.
+  `context.elastic_kv_ceiling` (null without elastic KV), so a client can compact a conversation first. `--kv-pool N` or
+  `full` holds the KV of N tokens (or of every slot's whole context) from the end of the start: those cells take no VRAM
+  when a request backs them and give none back, and the ceiling counts them ([running](../running.md#concurrent-requests)).
 
 ## Long prompts
 
@@ -67,13 +79,29 @@ On when the pack has the MTP drafter. `--spec N` sets the window (default 8: the
 plain decoding's ([precision](../precision/qwen38-flash-next.md#drafting-does-not-change-output)). Structured output drafts best
 and prose least.
 
+A DFlash 2 block drafter in the pack drafts instead of the MTP (`--drafter mtp` takes the MTP). For
+[incoai/Qwen3.8-Flash-Next-DFlash2](https://huggingface.co/incoai/Qwen3.8-Flash-Next-DFlash2), which was trained on the mean
+of each target layer's hyper-connection streams:
+
+```sh
+python3 tools/convert/convert.py --drafter Qwen3.8-Flash-Next-DFlash2 --drafter-hc-mean --into PACK.basalt --undo-dir UNDO
+```
+
+With the default eight-row MTP window and multiple server slots, a single active request can use idle verification
+rows for a complete repeating series during greedy, unconstrained decoding. On one GPU, the request needs
+sustained high acceptance and time for the adaptive cache to learn its experts. In peer mode, the adaptive
+tiers need earlier traffic to warm up. A request that starts with cold tiers keeps the ordinary window.
+Once warm, they can serve the first complete proposal from a request that has run alone. After a shared
+round, the remaining request has to sustain high acceptance on its own.
+The engine captures the wider graph on demand, and the neural draft window stays at eight rows.
+
 ## Parallel slots
 
 Slots come from the elastic KV: one request runs at a time unless `--max-running N` asks for up to 64
 ([running](../running.md#concurrent-requests)), and the batch windows are sized for N slots, so more slots leave a smaller
-expert cache. A start whose KV is not elastic (a layer split, `--kv-resident`, `--vram-elastic`, a context the elastic base
-covers) gives each of its N slots the whole context. Every `--kv` format serves its slots: `fp16` (resident), `int8`, `k8v5` (resident or streamed) and resident
-`nvfp4` run the slots' rows in shared windows, `q4_0` and `k8v4` have no shared-window attention kernel and streamed `nvfp4` no segment stream resolve, so their
+expert cache. With elastic KV, an extra slot gets its GPU state when first used and returns it when the conversation
+leaves VRAM. A small context within the base, `--vram-elastic`, disk streaming or a device without CUDA VMM keeps
+the GPU state allocated from the start. A layer split whose cards cannot hold a slot of the whole context beside one conversation runs one conversation with no slots. Every `--kv` format serves its slots: `fp16` (resident), `int8`, `k8v5` and `nvfp4` (resident or streamed) run the slots' rows in shared windows, and `k8v4` and streamed `fp16` have no shared-window attention kernel, so their
 slots take turns on the single-stream
 window (about a tenth below one stream's speed in total, not a gain from more streams). A slot backs the KV cells its conversation
 holds (its running state and as many cells again as it has, from the expert cache), an idle conversation's KV moves to RAM when
@@ -89,15 +117,20 @@ machine; frames decode on the GPU with NVDEC ([video](../running.md#video)).
 
 - **Template and calls:** the checkpoint's template (`serve/chat_template.jinja` shape) with
   `<tool_call><function=NAME><parameter=K>V</parameter></function></tool_call>` calls, several per turn. A
-  `<tool_call>` with no `<function=` behind it is text, in the answer as in the thinking.
+  `<tool_call>` with no `<function=` behind it is text, in the answer as in the thinking. When the request offers no
+  tools (including `tool_choice: "none"`), a call stays in the thinking or answer as text.
 - **A call inside the thinking:** the model may write the call before its own `</think>`. A call there ends the thinking
   and is a call, as Qwen's own parsers take one: at the start of a line, outside code. A tag the thinking mentions in a
   sentence, on a line with no name behind it, or inside a code fence or an inline span stays thinking text, so a turn
-  that reads or quotes call markup keeps its thinking.
+  that reads or quotes call markup keeps its thinking. The quote test looks at the tag's own line: a quote left open on an
+  earlier line neither hides a later call nor turns one into text. A fence the thinking ended inside still pairs the answer's fence
+  lines, but it does not turn a call the model writes in its answer into text.
 - **A marker inside a quote:** a turn that writes about the end-of-turn marker ("the parser extracts `<|im_end|>`") ends
   its answer on it. Where the answer stops just inside a quote the model opened, the marker stays text and the reply goes
   on, so the answer is not cut in the middle of a sentence. A quote that closes one, as at the end of an answer wrapped
-  in quotes, opens nothing, so the marker after it ends the turn.
+  in quotes, opens nothing, so the marker after it ends the turn. An apostrophe inside a word is no quote at all:
+  `It's called 'strata'` ends after its pair of quotes, and the marker there ends the turn. A `'` or `"` right after a
+  digit is a measure (`6'9"`), so the marker after it ends the turn, also where the model did open a quote there.
 - **Replayed thinking:** an earlier turn's thinking goes back into the prompt with its tags as text, so a call written there is
   never a marker.
 

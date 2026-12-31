@@ -9,8 +9,11 @@
 
 #include "basalt/log.hpp"
 #include "basalt/core/expert_tier.hpp"          // lend(), the card room a window borrows back from the tier's copies
+#include "basalt/core/tier_reports.hpp"
+#include "basalt/program/expert_spill.hpp"
 #include "basalt/core/window_sync.hpp"
 #include "basalt/core/device_copy.hpp"          // device_copy, a parked conversation's cells
+#include "basalt/core/cell_copy.hpp"
 #include "basalt/core/gpu_mem_info.hpp"         // gpu_mem_info, the card room a window is sized from
 #include "basalt/core/conversation_cache.hpp"   // ConversationKv, what a parked conversation keeps by position
 #include "basalt/core/checkpoint_regions.hpp"   // RunningState
@@ -28,25 +31,37 @@
 #include <limits>
 #include <memory>
 #include <string>
+#include <tuple>
 #include <vector>
 
 namespace basalt::models::glm5next {
 
 GlmSession::GlmSession(GlmModel& model, const CacheDims& dims, uint64_t context, int n_seq, std::string& err)
     : model_(model), device_(model.device()), dims_(dims), context_(context), n_seq_(n_seq), n_vocab_(model.desc().n_vocab) {
-    if (cudaStreamCreate(&stream_) != cudaSuccess) {
-        err = "glm5next session: cannot create CUDA stream";
+    // The CUDA result is named rather than interpreted: the session builds right after the tiers have committed
+    // their host pins, so a failure deferred from that phase surfaces at the next checked call (#2733, #2350) and
+    // reads as a stream or memory problem only because the code is dropped.
+    const cudaError_t e_stream = cudaStreamCreate(&stream_);
+    if (e_stream != cudaSuccess) {
+        int at = -1;
+        if (cudaGetDevice(&at) != cudaSuccess) at = -1;   // the card the call ran on; unknown if that query failed
+        err = std::string("glm5next session: cannot create CUDA stream: ") + cudaGetErrorString(e_stream) +
+              " (code " + std::to_string((int) e_stream) + "), current device " + std::to_string(at) +
+              ", model device " + std::to_string(device_);
         return;
     }
     if (!caches_.alloc(dims, context, n_seq, err)) return;
     const size_t n_logits = (size_t) n_vocab_;
-    const cudaError_t e = cudaMalloc(reinterpret_cast<void**>(&logits_), n_logits * sizeof(float));
-    if (e != cudaSuccess) {
-        err = "glm5next session: out of device memory for logits";
+    const cudaError_t e_logits = cudaMalloc(reinterpret_cast<void**>(&logits_), n_logits * sizeof(float));
+    if (e_logits != cudaSuccess) {
+        err = std::string("glm5next session: the logits allocation was refused: ") + cudaGetErrorString(e_logits) +
+              " (code " + std::to_string((int) e_logits) + ")";
         return;
     }
-    if (cudaMalloc(reinterpret_cast<void**>(&pick_), (size_t) kExpertRows * sizeof(int32_t)) != cudaSuccess) {
-        err = "glm5next session: out of device memory for the sampled pick";
+    const cudaError_t e_pick = cudaMalloc(reinterpret_cast<void**>(&pick_), (size_t) kExpertRows * sizeof(int32_t));
+    if (e_pick != cudaSuccess) {
+        err = std::string("glm5next session: the sampled pick allocation was refused: ") +
+              cudaGetErrorString(e_pick) + " (code " + std::to_string((int) e_pick) + ")";
         return;
     }
     basalt::log::info("basalt glm5next session", "context=%llu n_seq=%d caches=%llu bytes", (unsigned long long) context,
@@ -58,6 +73,7 @@ GlmSession::~GlmSession() {
     if (logits_) cudaFree(logits_);
     if (pick_) cudaFree(pick_);
     if (d_bias_) cudaFree(d_bias_);
+    if (d_resample_bias_) cudaFree(d_resample_bias_);
     if (d_mask_) cudaFree(d_mask_);
     if (stream_) cudaStreamDestroy(stream_);
     caches_.free();
@@ -191,7 +207,7 @@ model::Result GlmSession::set_logit_bias(const float* bias) {
 /// One row of the last window, drawn again under the grammar's mask. The row's logits are where the window's own pick
 /// came from - the session's buffer for a single row, the pass's row rows otherwise - and the sampler settings are the
 /// window's, so the mask is the only thing that changes.
-model::Result GlmSession::resample_row(int row, const float* bias, int32_t& token) {
+model::Result GlmSession::resample_row(int row, const uint32_t* allow_mask, const float* bias, int32_t& token) {
     // The pass has to exist already: a window is the only thing that leaves logits worth drawing from again.
     if (!forward_) return {model::Status::Error, "glm5next: no window has run, so there is nothing to draw again"};
     std::string err;
@@ -202,18 +218,32 @@ model::Result GlmSession::resample_row(int row, const float* bias, int32_t& toke
         return {model::Status::Error, "glm5next: row " + std::to_string(row) +
                                           " is outside the last window's " + std::to_string(rows) + " rows of logits"};
     const float* src = rows == 1 ? logits_ : f->row_logits() + (size_t) row * n_vocab_;
-    const size_t bytes = (size_t) n_vocab_ * sizeof(float);
-    if (!d_mask_) {
-        void* v = nullptr;
-        if (cudaMalloc(&v, bytes) != cudaSuccess)
-            return {model::Status::Error, "glm5next: out of device memory for a grammar mask"};
-        d_mask_ = (float*) v;
+    if (allow_mask) {
+        const size_t bytes = (((size_t) n_vocab_ + 31u) / 32u) * sizeof(uint32_t);
+        if (!d_mask_) {
+            void* v = nullptr;
+            if (cudaMalloc(&v, bytes) != cudaSuccess)
+                return {model::Status::Error, "glm5next: out of device memory for a grammar mask"};
+            d_mask_ = (uint32_t*) v;
+        }
+        // on this session's stream, as set_logit_bias does: the draw below reads what this uploads
+        if (cudaMemcpyAsync(d_mask_, allow_mask, bytes, cudaMemcpyHostToDevice, stream_) != cudaSuccess)
+            return {model::Status::Error, "glm5next: the grammar mask upload failed"};
     }
-    // on this session's stream, as set_logit_bias does: the draw below reads what this uploads
-    if (cudaMemcpyAsync(d_mask_, bias, bytes, cudaMemcpyHostToDevice, stream_) != cudaSuccess)
-        return {model::Status::Error, "glm5next: the grammar mask upload failed"};
+    if (bias) {
+        const size_t bytes = (size_t) n_vocab_ * sizeof(float);
+        if (!d_resample_bias_) {
+            void* v = nullptr;
+            if (cudaMalloc(&v, bytes) != cudaSuccess)
+                return {model::Status::Error, "glm5next: out of device memory for a resample bias"};
+            d_resample_bias_ = (float*) v;
+        }
+        if (cudaMemcpyAsync(d_resample_bias_, bias, bytes, cudaMemcpyHostToDevice, stream_) != cudaSuccess)
+            return {model::Status::Error, "glm5next: the resample bias upload failed"};
+    }
     kernels::SamplerParams sp = sampling_;
-    sp.logit_bias = d_mask_;
+    sp.logit_bias = bias ? d_resample_bias_ : (bias_on_ ? d_bias_ : nullptr);
+    sp.allow_mask = allow_mask ? d_mask_ : nullptr;
     sp.counter = draws_++;   // a fresh draw, so the row does not pick what its undrawn draw already picked
     kernels::sample_tokens(src, 1, n_vocab_, nullptr, 0, sp, pick_, stream_);
     int32_t got = -1;
@@ -238,26 +268,28 @@ model::ModelSession::ExpertCounts GlmSession::expert_counts() const {
     // The tier counts from the first lookup it served, so these are totals: the serve layer deltas them against what
     // it read when the request started. The drafter's tier is not folded in - the same choice the deepseek41 and
     // hy4flash sessions make - because a draft is one row, and its experts would blur the per-request split.
-    core::ExpertTier* t = model_.tier();
-    if (t == nullptr) return {};
-    return {t->hits(), t->lookups(), t->offloaded(), t->file_lookups()};
+    core::ExpertTier* const t = model_.tier();
+    return core::tier_counts({&t, 1});
 }
 
 std::vector<model::ModelSession::CardExperts> GlmSession::experts_by_card() const {
     // One line per card the tier keeps a card arena on: the main card and, with `--gpu-mode peer`, each second card.
     // The drafter's tier keeps arenas of its own and is not folded in, as in the deepseek41 and hy4flash sessions,
     // which report the one tier their sessions have.
-    std::vector<CardExperts> out;
-    if (core::ExpertTier* t = model_.tier())
-        for (const core::ExpertTier::CardSlots& c : t->slots_by_card()) out.push_back({c.device, c.slots, c.bytes});
-    return out;
+    core::ExpertTier* const t = model_.tier();
+    return core::tier_cards({&t, 1});
 }
 
 bool GlmSession::expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) {
-    core::ExpertTier* t = model_.tier();
-    if (t == nullptr) return false;
-    t->expert_map(total, homes, routed);
-    return true;
+    core::ExpertTier* const t = model_.tier();
+    return core::tier_map({&t, 1}, total, homes, routed);
+}
+
+std::string GlmSession::info_words() const {
+    const std::string kv = "kv=f32";   // cache_buf.hpp: every cache is float
+    core::ExpertTier* const tiers[] = {model_.tier(), model_.draft_tier()};
+    const std::string words = core::tier_info_words(tiers, kv);
+    return words.empty() ? kv + " " + program::spill_words({}) : words;
 }
 
 model::Result GlmSession::draft_begin(int32_t anchor, int64_t pos, int n) {
@@ -268,7 +300,7 @@ model::Result GlmSession::draft_begin(int32_t anchor, int64_t pos, int n) {
     if (!f) return {model::Status::Error, err};
     if (!f->drafts())
         return {model::Status::NotImplemented, "glm5next: this pack's next-n block cannot run as a drafter"};
-    // a restored conversation has no kept hidden until its first window runs: no draft this time
+    // A new conversation has no predecessor hidden until its first window runs.
     if (!f->draft_ready(pos)) return {};
     int32_t id = -1;
     float conf = 0.f;
@@ -344,7 +376,9 @@ model::Result GlmSession::decode_window(const model::DecodeRequest& r) {
     std::string err;
     GlmForward* f = forward(err);
     if (!f) return {model::Status::Error, err};
+    cells_valid_ = std::min(cells_valid_, r.pos);
     if (!f->run(0, r.tokens, r.n_tokens, r.pos, err, rows)) return {model::Status::Error, err};
+    cells_valid_ = r.pos + r.n_tokens;
     std::vector<int32_t> picks((size_t) rows, -1);
     const bool sampled = r.sampling && !r.sampling->greedy;
     // What this window samples with, kept for resample_row: a grammar's re-draw repeats the window's own chain, with
@@ -410,32 +444,40 @@ model::Result GlmSession::decode_window(const model::DecodeRequest& r) {
 // hy4flash session splits its own.
 
 size_t GlmSession::running_bytes() const {
-    size_t n = 0;
+    size_t n = GlmForward::checkpoint_bytes(model_.geo(), context_);
     for (const auto& b : caches_.running_blocks(0)) n += b.second * sizeof(float);
     return n;
 }
 
 model::Result GlmSession::running_state(int64_t pos, bool save, core::RunningState& st) {
-    if (pos < 0) return {model::Status::Error, "glm5next: a negative checkpoint position"};
+    if (pos < 0 || (uint64_t) pos > context_ || (save && pos > cells_valid_))
+        return {model::Status::Error, "glm5next: checkpoint exceeds valid cells"};
+    std::string err;
+    GlmForward* f = forward(err);
+    if (!f) return {model::Status::Error, err};
     if (save) {
-        std::string err;
-        GlmForward* f = forward_ ? forward(err) : nullptr;
-        if (forward_ && !f) return {model::Status::Error, err};
-        if (f && !f->settle_at(pos, err)) return {model::Status::Error, err};
-        if (!f && pos > 0) return {model::Status::Error, "glm5next: a checkpoint past a conversation that never ran"};
+        if (!f->settle_at(pos, err)) return {model::Status::Error, err};
     }
     st.head.clear();
     st.regions.clear();
     st.peer_regions.clear();
     st.further.clear();
     for (const auto& b : caches_.running_blocks(0)) st.regions.push_back({b.first, b.second * sizeof(float)});
+    if (!f->running_state(pos, save, st, err)) return {model::Status::Error, err};
     st.stream = stream_;
     return {};
 }
 
-model::Result GlmSession::running_restored(int64_t pos, const uint8_t*) {
-    if (pos < 0) return {model::Status::Error, "glm5next: a negative restored position"};
-    if (forward_) forward_->restored(pos);
+model::Result GlmSession::running_restored(int64_t pos, const uint8_t* head) {
+    if (pos < 0 || pos > cells_valid_) return {model::Status::Error, "glm5next: checkpoint exceeds valid cells"};
+    std::string err;
+    GlmForward* f = forward(err);
+    if (!f || !f->restored(pos, head, err)) {
+        cells_valid_ = 0;
+        return {model::Status::Error, err};
+    }
+    cells_valid_ = pos;
+    draft_ready_ = false;
     return {};
 }
 
@@ -459,9 +501,56 @@ size_t GlmSession::cells_bytes(int64_t positions) const {
 
 int64_t GlmSession::disk_row_cells() const { return std::max(1, caches_.dims().kpool); }
 
+bool GlmSession::can_copy_cells_from(const model::ModelSession& from, int64_t positions) const {
+    const auto* src = dynamic_cast<const GlmSession*>(&from);
+    if (!src || src == this || &src->model_ != &model_ || device_ != src->device_ || positions < 0 ||
+        (uint64_t) positions > context_ || positions > src->cells_valid_ || context_ != src->context_ ||
+        n_seq_ != src->n_seq_ || caches_.context() != context_ || src->caches_.context() != context_) return false;
+    const auto shape = [](const CacheDims& d) {
+        return std::tie(d.n_kda, d.n_mla, d.n_idx, d.n_head, d.head_dim, d.conv,
+                        d.kv_lora, d.idx_dim, d.kpool, d.n_mla_draft);
+    };
+    if (shape(caches_.dims()) != shape(src->caches_.dims())) return false;
+    const CacheDims& d = caches_.dims();
+    for (int l = 0; l < d.n_mla; ++l)
+        if (!caches_.mla_latent(0, l) || !src->caches_.mla_latent(0, l) ||
+            !caches_.idx_pooled(0, l) || !src->caches_.idx_pooled(0, l)) return false;
+    for (int l = 0; l < d.n_mla_draft; ++l)
+        if (!caches_.draft_latent(0, l) || !src->caches_.draft_latent(0, l)) return false;
+    return true;
+}
+
+model::Result GlmSession::copy_cells_from(model::ModelSession& from, int64_t positions) {
+    if (!can_copy_cells_from(from, positions))
+        return {model::Status::Refused, "glm5next: incompatible positional cache copy"};
+    auto& src = static_cast<GlmSession&>(from);
+    const CacheDims& d = caches_.dims();
+    core::CellCopyPlan plan;
+    plan.add_stream(device_, stream_);
+    plan.add_stream(device_, src.stream_);
+    for (int l = 0; l < d.n_mla; ++l) {
+        plan.rows(caches_.mla_latent(0, l), src.caches_.mla_latent(0, l), (size_t) d.kv_lora * sizeof(float),
+                  positions, 0, 0, device_, stream_, src.stream_);
+        plan.rows(caches_.idx_pooled(0, l), src.caches_.idx_pooled(0, l), (size_t) d.idx_dim * sizeof(float),
+                  pooled_rows_for(d, context_, positions), 0, 0, device_, stream_, src.stream_);
+    }
+    for (int l = 0; l < d.n_mla_draft; ++l)
+        plan.rows(caches_.draft_latent(0, l), src.caches_.draft_latent(0, l), (size_t) d.kv_lora * sizeof(float),
+                  positions, 0, 0, device_, stream_, src.stream_);
+    std::string err;
+    if (!plan.valid(err) || !plan.drain(err)) return {model::Status::Error, err};
+    // The constructor backs every positional array for the full context.
+    cells_valid_ = 0;
+    if (!plan.copy(err)) return {model::Status::Error, err};
+    cells_valid_ = positions;
+    draft_ready_ = false;
+    return {};
+}
+
 model::Result GlmSession::save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) {
     const CacheDims& d = caches_.dims();
-    if (positions < 0 || (uint64_t) positions > context_) return {model::Status::Error, "glm5next: positions past the context"};
+    if (positions < 0 || (uint64_t) positions > context_ || positions > cells_valid_)
+        return {model::Status::Error, "glm5next: positions past valid cache cells"};
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "glm5next: the window before a save failed"};
     kv.clear();
     const size_t rb = (size_t) d.kv_lora * sizeof(float), pb = (size_t) d.idx_dim * sizeof(float);
@@ -516,6 +605,7 @@ model::Result GlmSession::restore_cells(const std::vector<core::ConversationKv>&
             return basalt::core::device_copy((uint8_t*) dev + at, p, n, cudaMemcpyHostToDevice) == cudaSuccess;
         });
     };
+    cells_valid_ = 0;
     for (size_t i = 0; i < kv.size(); ++i) {
         const bool draft = (int) i >= d.n_mla;
         const core::ConversationKv& k = kv[i];
@@ -531,6 +621,8 @@ model::Result GlmSession::restore_cells(const std::vector<core::ConversationKv>&
                 return {model::Status::Error, "glm5next: writing a cache back failed"};
         }
     }
+    cells_valid_ = positions;
+    draft_ready_ = false;
     return {};
 }
 
@@ -563,7 +655,9 @@ model::Result GlmSession::prefill_chunk(const model::PrefillRequest& r) {
     }
     for (int done = 0; done < r.n_tokens; done += cap) {
         const int piece = std::min(cap, r.n_tokens - done);
+        cells_valid_ = std::min(cells_valid_, r.pos + done);
         if (!f->run(0, r.tokens + done, piece, r.pos + done, err)) return {model::Status::Error, err};
+        cells_valid_ = r.pos + done + piece;
         if (r.progress) r.progress(done + piece);
         // The read ends here and cannot be continued, which is all `stop` asks of a model that finishes a window.
         if (r.stop && r.stop()) return {model::Status::Ok, ""};

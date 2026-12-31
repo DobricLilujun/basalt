@@ -1,7 +1,7 @@
 // tests/models/qwen4exp/kernels/qsa_dec_fused_parity.cpp - qsa_dec_kv_post / qsa_dec_q_post against the separate kernels the verify
-// window ran, including rotated Q4_0 or NVFP4 or INT8 appends with a host copy. Checks bitwise parity for windows of
+// window ran, including resident FP16 and rotated NVFP4 or INT8 with a host copy. Checks bitwise parity for windows of
 // 1..8 rows at every block phase, with and without a rotary offset, then measures the separate and fused stages.
-//   qsa_dec_fused_parity [iters] [split] [q4] [fp4]   (fp4: NVFP4 blocks instead of Q4_0; needs q4)
+//   qsa_dec_fused_parity [iters] [split] [0=int8|1=nvfp4|fp16]
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q8.hpp"
@@ -13,6 +13,8 @@
 #include "basalt/models/qwen4exp/kernels/qsa_dec_fused.hpp"
 #include "basalt/models/qwen4exp/kernels/rope_scaling.hpp"
 
+#include "basalt/kernels/f16_bits.hpp"
+
 #include <algorithm>
 #include <bit>
 #include <cuda_runtime.h>
@@ -21,6 +23,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <random>
 #include <vector>
 
@@ -54,6 +57,7 @@ template <typename T> void cpy(T* dst, const T* src, size_t n) { ck(cudaMemcpy(d
 struct State {
     int8_t *kq, *vq, *hkq, *hvq;
     uint8_t *k4, *v4, *hk4, *hv4;
+    uint16_t *k_pool, *v_pool;
     uint16_t *ks, *vs, *hks, *hvs;
     float *tail, *dead, *pooled, *snap;
     int32_t* bpos;
@@ -63,12 +67,8 @@ struct State {
 int main(int argc, char** argv) {
     const int iters = argc > 1 ? std::atoi(argv[1]) : 500;
     const bool split = argc > 2 && std::atoi(argv[2]) != 0;   // kv_post as its two parts
-    const bool q4 = argc > 3 && std::atoi(argv[3]) != 0;
-    const bool fp4 = argc > 4 && std::atoi(argv[4]) != 0;   // NVFP4 in the same 18-byte slots
-    if (fp4 && !q4) {
-        std::fprintf(stderr, "fp4 needs q4\n");
-        return 2;
-    }
+    const bool fp16 = argc > 3 && std::strcmp(argv[3], "fp16") == 0;
+    const bool q4 = !fp16 && argc > 3 && std::atoi(argv[3]) != 0;
     const k::QsaShapes s = k::qsa_real_shapes();
     const int NKV = (int) s.n_head_kv, HD = (int) s.head_dim, NH = (int) s.n_head, IQ = (int) s.idx_n_head,
               ID = (int) s.idx_dim, P = (int) s.page_size;
@@ -80,12 +80,15 @@ int main(int argc, char** argv) {
     std::normal_distribution<float> nd(0.f, 1.f);
     std::vector<int32_t> table(pages);
     for (int i = 0; i < pages; ++i) table[i] = (i * 7 + 3) % pages;
-    for (int i = 5; i < pages; i += 61) table[i] = -1;   // streamed-out pages: host copy only
+    if (!fp16)   // streamed-out pages: host copy only
+        for (int i = 5; i < pages; i += 61) table[i] = -1;
     int32_t* d_table = dalloc<int32_t>(pages);
     up(d_table, table);
     State st[2]{};
     for (State& x : st) {
-        if (q4) {
+        if (fp16) {
+            x.k_pool = dalloc<uint16_t>(rows * HD); x.v_pool = dalloc<uint16_t>(rows * HD);
+        } else if (q4) {
             const size_t bytes = rows * k::kv_q4_bytes_per_head(HD);
             x.k4 = dalloc<uint8_t>(bytes); x.v4 = dalloc<uint8_t>(bytes);
             x.hk4 = dalloc<uint8_t>(bytes); x.hv4 = dalloc<uint8_t>(bytes);
@@ -125,12 +128,16 @@ int main(int argc, char** argv) {
         const int32_t* pos_i = pos + MT * (NH + NKV);
         k::KvHostPools hp;
         if (q4) { hp.k_q4 = x.hk4; hp.v_q4 = x.hv4; }
-        else { hp.k_q = x.hkq; hp.v_q = x.hvq; hp.k_scale = x.hks; hp.v_scale = x.hvs; }
+        else if (!fp16) { hp.k_q = x.hkq; hp.v_q = x.hvq; hp.k_scale = x.hks; hp.v_scale = x.hvs; }
         if (which == 0) {
             k::native_qsa_rms_norm_weighted(kc, knorm, kc, HD, n * NKV, 1e-6f, cs);
             k::native_rope_apply(kc, kc, n * NKV, HD, 64, sc, pos_k, cs);
             k::copy_from_mapped(x.snap, x.tail, TS, cs);
-            if (q4) {
+            if (fp16) {
+                for (int t = 0; t < n; ++t)
+                    k::kv_append_step(x.k_pool, x.v_pool, d_table, steps + t * k::kStepCount, kc + t * NKV * HD,
+                                      vcur + t * NKV * HD, s, cs);
+            } else if (q4) {
                 if (capture_rotation_input) {
                     ck(cudaStreamSynchronize(cs), "before K rotation");
                     k_before_rotation = down(kc, (size_t) n * NKV * HD);
@@ -139,7 +146,7 @@ int main(int argc, char** argv) {
                 k::fwht256_cuda(vcur, vrot, n * NKV, cs);
                 for (int t = 0; t < n; ++t)
                     k::kv_append_q4_step(x.k4, x.v4, d_table, steps + t * k::kStepCount, kc + t * NKV * HD,
-                                         vrot + t * NKV * HD, s, cs, &hp, fp4);
+                                         vrot + t * NKV * HD, s, cs, &hp, true);
             } else {
                 for (int t = 0; t < n; ++t)
                     k::kv_append_q8_step(x.kq, x.vq, x.ks, x.vs, d_table, steps + t * k::kStepCount, kc + t * NKV * HD,
@@ -166,18 +173,22 @@ int main(int argc, char** argv) {
             k::QsaDecKvPost a;
             a.kcur = kc; a.vcur = vcur; a.pos_k = pos_k; a.k_norm = knorm; a.steps = steps;
             a.k_q = x.kq; a.v_q = x.vq; a.k_scale = x.ks; a.v_scale = x.vs; a.page_table = d_table; a.host = hp;
-            a.k_q4 = x.k4; a.v_q4 = x.v4; a.kv_fp4 = fp4;
+            a.k_pool = x.k_pool; a.v_pool = x.v_pool;
+            a.k_q4 = x.k4; a.v_q4 = x.v4; a.kv_fp4 = q4;
             a.idx_raw = raw; a.idx_k_norm = iknorm; a.tail = x.tail; a.dead = x.dead; a.pooled = x.pooled; a.pooled_stride = (int) ID;
             a.block_pos = x.bpos; a.tail_snap = x.snap; a.max_cells = max_cells; a.eps = 1e-6f;
-            if (split) {   // the indexer part, then the K/V part
+            k::QsaDecQPost b;
+            b.q_full = qfull; b.qcur = qcur[1]; b.pos_q = pos_q; b.q_norm = qnorm; b.q_idx = qidx[1]; b.pos_i = pos_i;
+            b.idx_q_norm = iqnorm; b.eps = 1e-6f; b.rot = q4;
+            if (split && fp16) {   // the solo window runs the indexer halves together
+                k::qsa_dec_idx_post(a, b, n, s, sc, cs);
+                a.part = b.part = 1;
+            } else if (split) {
                 a.part = 2;
                 k::qsa_dec_kv_post(a, n, s, sc, cs);
                 a.part = 1;
             }
             k::qsa_dec_kv_post(a, n, s, sc, cs);
-            k::QsaDecQPost b;
-            b.q_full = qfull; b.qcur = qcur[1]; b.pos_q = pos_q; b.q_norm = qnorm; b.q_idx = qidx[1]; b.pos_i = pos_i;
-            b.idx_q_norm = iqnorm; b.eps = 1e-6f; b.rot = q4;
             k::qsa_dec_q_post(b, n, s, sc, cs);
         }
     };
@@ -201,6 +212,14 @@ int main(int argc, char** argv) {
             up(pos, hp);
             rnd(kcur0, (size_t) n * NKV * HD, 1.5f);
             rnd(vcur, (size_t) n * NKV * HD, (rep % 5 == 0) ? 1e-3f : 1.0f);
+            if (!q4 && rep == 3) {   // extreme V groups - one value past fp16's range, one group all-NaN: both
+                                     // writers must clamp them identically (the pools are compared below)
+                const float big = 1e8f;
+                ck(cudaMemcpy((char*) vcur + 5 * 4, &big, 4, cudaMemcpyHostToDevice), "inject big");
+                std::vector<float> nans(64, std::numeric_limits<float>::quiet_NaN());
+                ck(cudaMemcpy((char*) vcur + (size_t) HD * 4, nans.data(), nans.size() * 4, cudaMemcpyHostToDevice),
+                   "inject nans");
+            }
             rnd(raw, (size_t) n * ID, 2.0f);
             rnd(qfull, (size_t) n * NH * 2 * HD, 1.2f);
             rnd(qidx0, (size_t) n * IQ * ID, 1.2f);
@@ -210,11 +229,11 @@ int main(int argc, char** argv) {
                 run(w, n, q4 && p == 0 && w == 0);
             }
             ck(cudaStreamSynchronize(cs), "sync");
-            if (q4) {
+            if (q4 || fp16) {
                 const auto k0 = down(kcur[0], (size_t) n * NKV * HD), k1 = down(kcur[1], k0.size());
                 const auto q0 = down(qcur[0], (size_t) n * NH * HD), q1 = down(qcur[1], q0.size());
                 bad_windows += ndiff(k0.data(), k1.data(), k0.size()) || ndiff(q0.data(), q1.data(), q0.size());
-                if (p == 0) {
+                if (q4 && p == 0) {
                     double max_error = 0.0, max_ref = 0.0;
                     auto compare_cpu = [&](const std::vector<float>& src, const std::vector<float>& gpu) {
                         for (size_t row = 0; row < src.size(); row += HD) {
@@ -231,7 +250,7 @@ int main(int argc, char** argv) {
                     compare_cpu(k_before_rotation, k1);
                     compare_cpu(q_before_rotation, q1);
                     const double relative = max_error / std::max(max_ref, 1e-30);
-                    std::printf("%s CPU rotation: max abs %.3g | relative max %.3g\n", fp4 ? "NVFP4" : "Q4_0", max_error,
+                    std::printf("NVFP4 CPU rotation: max abs %.3g | relative max %.3g\n", max_error,
                                 relative);
                     if (relative > 1e-6) ++g_fail;
                 }
@@ -246,13 +265,23 @@ int main(int argc, char** argv) {
         if (d) std::printf("  %s: %zu differ\n", what, d);
         bad += d;
     };
-    cmp("windows with different rotated K or Q", bad_windows);
+    cmp("windows with different K or Q", bad_windows);
     {
         auto compare_pool = [&](const char* name, const auto* a, const auto* b, size_t count) {
             const auto aa = down(a, count), bb = down(b, count);
             cmp(name, ndiff(aa.data(), bb.data(), count));
+            auto hash = [](const auto& buf) {
+                const auto* bytes = reinterpret_cast<const unsigned char*>(buf.data());
+                unsigned long long h = 0xcbf29ce484222325ull;
+                for (size_t i = 0; i < buf.size() * sizeof(buf[0]); ++i) h = (h ^ bytes[i]) * 0x100000001b3ull;
+                return h;
+            };
+            std::printf("  %s: reference %016llx fused %016llx\n", name, hash(aa), hash(bb));
         };
-        if (q4) {
+        if (fp16) {
+            compare_pool("FP16 K", st[0].k_pool, st[1].k_pool, rows * HD);
+            compare_pool("FP16 V", st[0].v_pool, st[1].v_pool, rows * HD);
+        } else if (q4) {
             const size_t bytes = rows * k::kv_q4_bytes_per_head(HD);
             compare_pool("packed K", st[0].k4, st[1].k4, bytes);
             compare_pool("packed V", st[0].v4, st[1].v4, bytes);
@@ -267,6 +296,15 @@ int main(int argc, char** argv) {
             compare_pool("v scales", st[0].vs, st[1].vs, rows * HD / 64);
             compare_pool("host k scales", st[0].hks, st[1].hks, rows * HD / 64);
             compare_pool("host v scales", st[0].hvs, st[1].hvs, rows * HD / 64);
+            long bads = 0;   // no writer may store a non-finite scale, even on a window carrying extreme values
+            for (State& x : st) {
+                for (const uint16_t* pool : {x.ks, x.vs, x.hks, x.hvs}) {
+                    const std::vector<uint16_t> scb = down(pool, rows * HD / 64);
+                    for (uint16_t b : scb) bads += std::isfinite(k::f32_from_f16(b)) ? 0 : 1;
+                }
+            }
+            if (bads) std::printf("  %ld stored scale(s) are not finite\n", bads);
+            bad += (size_t) bads;   // identical non-finite scales pass the bitwise comparisons above
         }
         auto af = down(st[0].pooled, (size_t) (max_cells / 4 + 2) * ID), bf = down(st[1].pooled, (size_t) (max_cells / 4 + 2) * ID);
         cmp("pooled", ndiff(af.data(), bf.data(), af.size()));
@@ -286,10 +324,13 @@ int main(int argc, char** argv) {
         cmp("q_idx (last window)", ndiff(af.data(), bf.data(), af.size()));
     }
     if (bad) ++g_fail;
-    std::printf("%s: %d windows, %lld cells: %s\n", !q4 ? "int8" : (fp4 ? "NVFP4" : "Q4_0"), windows, (long long) p,
+    std::printf("%s: %d windows, %lld cells: %s\n", fp16 ? "FP16" : q4 ? "NVFP4" : "int8", windows, (long long) p,
                 bad ? "FAIL" : "bitwise");
     // microbench: a window of n rows at a block-completing position
     for (int n : {1, 2, 3, 4, 8}) {
+        std::vector<int32_t> hs((size_t) n * k::kStepCount);
+        for (int t = 0; t < n; ++t) k::qsa_step_fill(hs.data() + t * k::kStepCount, MT - n + t, s);
+        up(steps, hs);
         float ms[2] = {0, 0};
         cudaEvent_t e0, e1;
         cudaEventCreate(&e0);
@@ -303,9 +344,10 @@ int main(int argc, char** argv) {
                 cudaEventElapsedTime(&ms[w], e0, e1);
             }
         }
-        // Main input/output rows and both packed pools. Ignore indexer metadata and cached norm weights.
+        // Main input/output rows and both cache pools. Ignore indexer metadata and cached norm weights.
         const size_t row_bytes = NKV * HD * 4 * 3 + ID * 4 + NH * HD * 4 * 2 + IQ * ID * 4 * 2;
-        const size_t pool_bytes = q4 ? 4 * NKV * k::kv_q4_bytes_per_head(HD)
+        const size_t pool_bytes = fp16 ? 2 * NKV * HD * sizeof(uint16_t)
+                                     : q4 ? 4 * NKV * k::kv_q4_bytes_per_head(HD)
                                      : 4 * NKV * (HD + HD / k::KV_Q8_GROUP * sizeof(uint16_t));
         const double bytes = (double) n * (row_bytes + pool_bytes);
         std::printf("n %d: separate kernels %7.2f us | fused %6.2f us (%.1f GB/s) | %.2fx\n", n, 1e3 * ms[0] / iters,

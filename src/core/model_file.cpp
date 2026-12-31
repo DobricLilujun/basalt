@@ -20,14 +20,19 @@ namespace basalt::core {
 // ================================ byte ranges ================================
 
 bool FileRange::exists() const {
+    if (held) return true;
     uint64_t sz = 0;
-    if (path.empty() || !platform::file_size(path, sz)) return false;
+    if (file) sz = file->size();
+    else if (path.empty() || !platform::file_size(path, sz)) return false;
     return offset <= sz && (bytes == 0 || bytes <= sz - offset);
 }
 
 uint64_t FileRange::size() const {
+    if (held) return held->size();
     uint64_t sz = 0;
-    if (path.empty() || !platform::file_size(path, sz) || offset > sz) return 0;
+    if (file) sz = file->size();
+    else if (path.empty() || !platform::file_size(path, sz)) return 0;
+    if (offset > sz) return 0;
     return bytes != 0 ? bytes : sz - offset;
 }
 
@@ -35,11 +40,11 @@ namespace {
 
 // A large read without the file cache: block-aligned unbuffered reads into an aligned bounce buffer, copied out.
 // False when the file system, the platform or the allocation refuses, and the caller takes the ordinary read.
-bool pread_direct(const std::string& path, void* dst, uint64_t n, uint64_t off) {
+bool pread_direct(const FileRange& range, void* dst, uint64_t n, uint64_t off) {
     constexpr uint64_t kAlign = 4096, kChunk = 16ull << 20;
     constexpr uint64_t kMaxU64 = std::numeric_limits<uint64_t>::max();
     if (n > kMaxU64 - off || off + n > kMaxU64 - (kAlign - 1)) return false;
-    const int fd = platform::open_unbuffered(path);
+    const int fd = range.file ? platform::open_unbuffered(range.file->fd()) : platform::open_unbuffered(range.path);
     if (fd < 0) return false;
     void* bounce = basalt::platform::alloc_aligned((size_t) (std::min<uint64_t>(n, kChunk) + 2 * kAlign), kAlign);
     if (bounce == nullptr) { platform::close_fd(fd); return false; }
@@ -67,21 +72,31 @@ bool pread_direct(const std::string& path, void* dst, uint64_t n, uint64_t off) 
 
 bool read_range_at(const FileRange& r, uint64_t off, void* dst, uint64_t n, std::string& err) {
     constexpr uint64_t kMaxU64 = std::numeric_limits<uint64_t>::max();
+    if (r.held) {
+        if (off > r.held->size() || n > r.held->size() - off) { err = "read past the end of " + r.path; return false; }
+        if (n > 0) std::memcpy(dst, r.held->data() + off, (size_t) n);
+        return true;
+    }
     if (r.bytes != 0 && (off > r.bytes || n > r.bytes - off)) { err = "read past the end of a section of " + r.path; return false; }
     if (off > kMaxU64 - r.offset || n > kMaxU64 - (r.offset + off)) { err = "read offset overflows in " + r.path; return false; }
     constexpr uint64_t kDirectMin = 256ull << 10;
-    if (n >= kDirectMin && pread_direct(r.path, dst, n, r.offset + off)) return true;
-    const int fd = platform::open_fd_utf8(r.path);
+    if (n >= kDirectMin && pread_direct(r, dst, n, r.offset + off)) return true;
+    const int fd = r.file ? r.file->fd() : platform::open_fd_utf8(r.path);
     if (fd < 0) { err = "cannot open " + r.path; return false; }
     const bool ok = platform::pread_all(fd, dst, n, r.offset + off);
-    platform::close_fd(fd);
+    if (!r.file) platform::close_fd(fd);
     if (!ok) err = "short read from " + r.path;
     return ok;
 }
 
 bool read_range(const FileRange& r, std::vector<uint8_t>& out, std::string& err) {
+    if (r.held) {
+        out = *r.held;
+        return true;
+    }
     uint64_t sz = 0;
-    if (r.path.empty() || !platform::file_size(r.path, sz)) { err = "cannot open " + r.path; return false; }
+    if (r.file) sz = r.file->size();
+    else if (r.path.empty() || !platform::file_size(r.path, sz)) { err = "cannot open " + r.path; return false; }
     if (r.offset > sz || (r.bytes != 0 && r.bytes > sz - r.offset)) {
         err = r.path + ": the section runs past the end of the file";
         return false;
@@ -116,6 +131,7 @@ struct JsonParser {
     const char* end;
     const char* begin;
     std::string err;
+    const std::function<bool(const std::string&)>& keep;
 
     bool fail(const char* what) {
         if (err.empty()) err = std::string(what) + " at byte " + std::to_string((size_t) (p - begin));
@@ -243,7 +259,7 @@ struct JsonParser {
                 ++p;
                 Json child;
                 if (!value(child, depth + 1)) return false;
-                v.members[std::move(key)] = std::move(child);
+                if (depth || !keep || keep(key)) v.members[std::move(key)] = std::move(child);
                 ws();
                 if (p < end && *p == ',') { ++p; continue; }
                 if (p < end && *p == '}') { ++p; return true; }
@@ -277,8 +293,9 @@ struct JsonParser {
 
 }  // namespace
 
-bool parse_json(const char* text, size_t n, Json& out, std::string& err) {
-    JsonParser ps{text, text + n, text, {}};
+bool parse_json(const char* text, size_t n, Json& out, std::string& err,
+                const std::function<bool(const std::string&)>& keep) {
+    JsonParser ps{text, text + n, text, {}, keep};
     out = Json{};
     if (!ps.value(out, 0)) { err = "json: " + ps.err; return false; }
     ps.ws();
@@ -288,40 +305,120 @@ bool parse_json(const char* text, size_t n, Json& out, std::string& err) {
 
 // ================================ the model file ================================
 
-bool ModelFile::open(const std::string& path, std::string& err) {
+namespace {
+
+std::string base_name(const std::string& path) {
+    const size_t at = path.find_last_of("/\\");
+    return at == std::string::npos ? path : path.substr(at + 1);
+}
+
+constexpr const char kFirstSuffix[] = "-01.basalt";
+
+/// The path of part `index` (from 0) of the pack whose first part is `first`: its trailing -01 becomes -02, -03, ...
+std::string part_path_of(const std::string& first, uint32_t index) {
+    char num[8];
+    std::snprintf(num, sizeof num, "-%02u", (unsigned) (index + 1));
+    return first.substr(0, first.size() - (sizeof kFirstSuffix - 1)) + num + ".basalt";
+}
+
+bool read_head(const platform::OpenedFile& file, std::vector<uint8_t>& head) {
+    if (file.size() < kHeaderBytes) return false;
+    head.resize((size_t) kHeaderBytes);
+    return platform::pread_all(file.fd(), head.data(), kHeaderBytes, 0);
+}
+
+}  // namespace
+
+bool ModelFile::open(const std::string& path, std::string& err, bool allow_parts) {
+    gguf_view_.reset();
     path_ = path;
     sections_.clear();
+    part_paths_.clear();
+    part_files_.clear();
     meta_ = Json{};
     meta_loaded_ = false;
-    uint64_t actual = 0;
-    if (!platform::file_size(path, actual)) { err = "cannot open " + path; return false; }
+    const std::string name = base_name(path);
+    auto first = platform::OpenedFile::open(path);
+    if (!first) { err = "cannot open " + path; return false; }
+    const uint64_t actual = first->size();
     if (actual < kHeaderBytes) { err = path + ": not a .basalt model file (too short)"; return false; }
-    std::vector<uint8_t> head((size_t) kHeaderBytes);
-    {
-        const int fd = platform::open_fd_utf8(path);
-        if (fd < 0) { err = "cannot open " + path; return false; }
-        const bool ok = platform::pread_all(fd, head.data(), kHeaderBytes, 0);
-        platform::close_fd(fd);
-        if (!ok) { err = "cannot read the header of " + path; return false; }
-    }
+    std::vector<uint8_t> head;
+    if (!read_head(*first, head)) { err = "cannot read the header of " + path; return false; }
     FileHeader h;
     std::memcpy(&h, head.data(), sizeof h);
     if (std::memcmp(h.magic, kModelMagic, sizeof kModelMagic) != 0) {
         err = path + ": not a .basalt model file (bad magic)";
         return false;
     }
-    if (h.version != kModelVersion) {
-        err = path + ": .basalt version " + std::to_string(h.version) + ", this build reads version " +
-              std::to_string(kModelVersion) +
-              (h.version < kModelVersion ? "; upgrade it with tools/migrations/basalt_v1_to_v2.py" : "");
+    if (h.version != kModelVersion && h.version != kModelVersionV2) {
+        err = path + ": .basalt version " + std::to_string(h.version) + ", this build reads versions " +
+              std::to_string(kModelVersionV2) + " and " + std::to_string(kModelVersion) +
+              (h.version < kModelVersionV2 ? "; upgrade it with tools/migrations/basalt_v1_to_v2.py" : "");
         return false;
     }
-    if (h.n_sections > kMaxSections) { err = path + ": the section table is too long"; return false; }
+    if (h.part != 0) { err = name + ": not part 1"; return false; }
+    if (h.version == kModelVersionV2 && h.extra_parts != 0) {
+        err = path + ": version 2 has no parts";
+        return false;
+    }
+    const uint32_t n_parts = (uint32_t) h.extra_parts + 1;
+    if (n_parts > kMaxParts) { err = name + ": too many parts"; return false; }
+    if (n_parts > 1 && !allow_parts) { err = name + ": this model reads one file, not parts"; return false; }
+    if (h.n_sections > kMaxSections ||
+        sizeof(FileHeader) + (size_t) h.n_sections * sizeof(SectionEntry) + (size_t) h.extra_parts * sizeof(PartEntry) >
+            kHeaderBytes) {
+        err = path + ": the section table is too long";
+        return false;
+    }
     if (actual < h.file_bytes) {
         err = path + ": truncated (" + std::to_string(actual) + " of " + std::to_string(h.file_bytes) + " bytes)";
         return false;
     }
+    if (actual > h.file_bytes) {
+        err = path + ": unexpected trailing bytes (" + std::to_string(actual) + " of " + std::to_string(h.file_bytes) + " bytes)";
+        return false;
+    }
     file_bytes_ = h.file_bytes;
+    pack_bytes_ = h.file_bytes;
+    part_paths_.push_back(path);
+    part_files_.push_back(std::move(first));
+    std::vector<uint64_t> part_bytes{h.file_bytes};
+    if (n_parts > 1) {
+        const size_t suffix = sizeof kFirstSuffix - 1;
+        if (name.size() < suffix || name.compare(name.size() - suffix, suffix, kFirstSuffix) != 0) {
+            err = name + ": not named -01";
+            return false;
+        }
+        for (uint32_t i = 1; i < n_parts; ++i) {
+            PartEntry pe;
+            std::memcpy(&pe, head.data() + sizeof(FileHeader) + (size_t) h.n_sections * sizeof(SectionEntry) +
+                                 (size_t) (i - 1) * sizeof pe, sizeof pe);
+            const std::string pp = part_path_of(path, i);
+            const std::string pn = base_name(pp);
+            auto part = platform::OpenedFile::open(pp);
+            if (!part) { err = pn + ": missing"; return false; }
+            const uint64_t have = part->size();
+            std::vector<uint8_t> ph;
+            if (!read_head(*part, ph)) { err = pn + ": not this pack"; return false; }
+            FileHeader x;
+            std::memcpy(&x, ph.data(), sizeof x);
+            if (std::memcmp(x.magic, kModelMagic, sizeof kModelMagic) != 0 || x.version != kModelVersion ||
+                x.part != i || x.extra_parts != h.extra_parts || std::memcmp(x.pack_id, h.pack_id, 32) != 0 ||
+                std::memcmp(pe.pack_id, h.pack_id, 32) != 0 || x.file_bytes != pe.bytes) {
+                err = pn + ": not this pack";
+                return false;
+            }
+            if (have < pe.bytes) { err = pn + ": truncated"; return false; }
+            if (have > pe.bytes) {
+                err = pn + ": unexpected trailing bytes (" + std::to_string(have) + " of " + std::to_string(pe.bytes) + " bytes)";
+                return false;
+            }
+            part_paths_.push_back(pp);
+            part_files_.push_back(std::move(part));
+            part_bytes.push_back(pe.bytes);
+            pack_bytes_ += pe.bytes;
+        }
+    }
     for (uint32_t i = 0; i < h.n_sections; ++i) {
         SectionEntry e;
         std::memcpy(&e, head.data() + sizeof(FileHeader) + (size_t) i * sizeof(SectionEntry), sizeof e);
@@ -329,8 +426,11 @@ bool ModelFile::open(const std::string& path, std::string& err) {
         s.name.assign(e.name, strnlen(e.name, sizeof e.name));
         s.offset = e.offset;
         s.bytes = e.bytes;
-        if (s.offset % kSectionAlign != 0 || s.offset < kHeaderBytes || s.offset > file_bytes_ ||
-            s.bytes > file_bytes_ - s.offset) {
+        if (e.part >= n_parts) { err = path + ": section '" + s.name + "' names a part the pack does not have"; return false; }
+        s.path = part_paths_[e.part];
+        s.part = e.part;
+        const uint64_t fb = part_bytes[e.part];
+        if (s.offset % kSectionAlign != 0 || s.offset < kHeaderBytes || s.offset > fb || s.bytes > fb - s.offset) {
             err = path + ": section '" + s.name + "' lies outside the file or is misaligned";
             return false;
         }
@@ -349,7 +449,7 @@ FileRange ModelFile::range(const std::string& name) const {
     const Section* s = find(name);
     // an empty section reads as absent (a zero size would mean "to the end of the file")
     if (s == nullptr || s->bytes == 0) return {};
-    return FileRange(path_, s->offset, s->bytes);
+    return FileRange(s->path, s->offset, s->bytes, part_files_[s->part]);
 }
 
 bool ModelFile::read(const std::string& name, std::vector<uint8_t>& out, std::string& err) const {
@@ -357,7 +457,7 @@ bool ModelFile::read(const std::string& name, std::vector<uint8_t>& out, std::st
     if (s == nullptr) { err = path_ + " has no '" + name + "' section"; return false; }
     out.resize((size_t) s->bytes);
     if (s->bytes == 0) return true;
-    return read_range_at(FileRange(path_, s->offset, s->bytes), 0, out.data(), s->bytes, err);
+    return read_range_at(FileRange(s->path, s->offset, s->bytes, part_files_[s->part]), 0, out.data(), s->bytes, err);
 }
 
 bool ModelFile::load_meta(std::string& err) {
@@ -436,6 +536,10 @@ bool ModelFile::register_gguf_view(std::string& err) const {
                 return false;
             }
         }
+        if (sec->path != gg->path) {
+            err = path_ + ": tensor " + name + " is in another part than the gguf section";
+            return false;
+        }
         if (off->u64() > sec->bytes) {
             err = path_ + ": tensor " + name + " runs past the end of its section";
             return false;
@@ -449,7 +553,10 @@ bool ModelFile::register_gguf_view(std::string& err) const {
         ti.offset = sec->offset + off->u64();
         view->tensors.push_back(std::move(ti));
     }
-    gguf_register_virtual(path_, std::move(view));
+    view->file = part_files_[gg != nullptr ? gg->part : 0];
+    if (gg != nullptr && gg->path != path_) view->data_path = gg->path;
+    gguf_register_virtual(path_, view);
+    gguf_view_ = std::move(view);
     return true;
 }
 
@@ -466,6 +573,7 @@ void model_sources(const ModelFile& m, ModelSources& s) {
     s.mtp_experts = m.range("mtp/experts");
     s.mtp_draft_vocab = m.range("mtp/draft_vocab");
     s.dflash2 = m.range("dflash2");
+    s.dmtp = m.range("dmtp");
     s.vision = m.range("vision/mmproj");
     s.model_path = m.path();
 }
@@ -544,16 +652,28 @@ bool hc_fp8_read(const ModelFile& mf, std::string& err) {
         err = "meta.hc_fp8 does not describe the hc_fp8 section";
         return false;
     }
+    const auto is_u64 = [](const Json* j) { return j != nullptr && j->type == Json::Type::Int && !j->neg; };
+    const auto mul_u64 = [](uint64_t a, uint64_t b, uint64_t& prod) {
+        if (a != 0 && b > std::numeric_limits<uint64_t>::max() / a) return false;
+        prod = a * b;
+        return true;
+    };
     for (const auto& [name, e] : tensors->members) {
         const Json *rows = e.get("rows"), *cols = e.get("cols"), *codes = e.get("codes"), *scales = e.get("scales");
-        if (rows == nullptr || cols == nullptr || codes == nullptr || scales == nullptr ||
-            codes->u64() + rows->u64() * cols->u64() > r.bytes || scales->u64() + rows->u64() * 2 > r.bytes) {
+        uint64_t q_bytes = 0, s_bytes = 0;
+        const bool ok = is_u64(rows) && is_u64(cols) && is_u64(codes) && is_u64(scales) &&
+                        rows->u64() <= std::numeric_limits<uint32_t>::max() &&
+                        cols->u64() <= std::numeric_limits<uint32_t>::max() &&
+                        mul_u64(rows->u64(), cols->u64(), q_bytes) && mul_u64(rows->u64(), 2, s_bytes) &&
+                        codes->u64() <= r.bytes && q_bytes <= r.bytes - codes->u64() &&
+                        scales->u64() <= r.bytes && s_bytes <= r.bytes - scales->u64();
+        if (!ok) {
             err = "meta.hc_fp8: " + name + " lies outside the section";
             t.clear();
             return false;
         }
         t[name] = HcFp8Copy{r.path, (uint32_t) rows->u64(), (uint32_t) cols->u64(), r.offset + codes->u64(),
-                            r.offset + scales->u64()};
+                            r.offset + scales->u64(), r.file};
     }
     return true;
 }

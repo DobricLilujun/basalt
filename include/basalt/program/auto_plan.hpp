@@ -27,14 +27,18 @@ struct AutoGiven {
 struct AutoInputs {
     uint64_t ram_total = 0;               ///< bytes
     uint64_t ram_available = 0;           ///< bytes
+    uint64_t ram_physical = 0;            ///< bytes of free RAM where ram_available is bounded by the commit charge, else 0
     std::vector<uint64_t> vram_free;      ///< bytes per card, card 0 first
     bool peer = false;                    ///< a second card serves as the peer expert tier
     bool serve = false;                   ///< peer-exclusive needs the serving mode
     // CPU topology: worker_cores = cores left for pool workers once the host thread has its own.
     int worker_cores = 1;
     int p_cores = 0;
+    int p_threads = 0;
     int e_cores = 0;
+    int cpus = 0;                         ///< logical CPUs, SMT siblings included, 0 = not known
     bool hybrid = false;
+    bool guest_topology = false;
     double cpu_quota = 0;                 ///< cgroup CPU quota in CPUs, 0 = none
     // Pack sizes in bytes.
     uint64_t complement_full = 0;         ///< experts no GPU tier holds, with the peer's also in RAM
@@ -54,14 +58,15 @@ struct AutoPlan {
     uint64_t resident_bytes = 0;          ///< the same in bytes, exact: what the RAM copy is sized by
     AutoAffinity pool_affinity = AutoAffinity::All;
     int pool_workers = 1;
+    int pool_workers_low = 0;             ///< with neither pool setting given: the count the pool measures against (kernels::cpu::PoolCount)
     AutoSource peer_exclusive_src = AutoSource::Auto;
     AutoSource resident_src = AutoSource::Auto;
     AutoSource pool_affinity_src = AutoSource::Auto;
     AutoSource pool_workers_src = AutoSource::Auto;
 };
 
-/// The pool size used when no worker count is given (kernels::cpu::auto_pool_workers, the rule both the tier's default and
-/// this plan apply).
+/// The physical-core base pool size (kernels::cpu::auto_pool_workers).  choose_auto and start_pool_workers use
+/// kernels::cpu::auto_pool_count so hybrid and non-hybrid SMT CPUs also get their runtime-tuned count pair.
 int auto_pool_workers(const AutoInputs& in, AutoAffinity affinity);
 
 AutoPlan choose_auto(const AutoInputs& in);

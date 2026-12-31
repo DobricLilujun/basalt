@@ -21,6 +21,16 @@ struct Done {
     std::string finish;
 };
 
+/// Token bursts use seconds from the batch's start, as do submission and completion.
+struct Burst { double at_s; long long tokens; };
+struct SlotResult {
+    Done d;
+    double submitted_s = 0, completed_s = 0;
+    // Done::wall_s and first_token_s are relative to this slot's submission.
+    long long windows = 0;
+    std::vector<Burst> bursts;
+};
+
 /// The engine started with `--serve`; stdin / stdout are the protocol, stderr goes to a log file.
 class Engine {
 public:
@@ -33,6 +43,9 @@ public:
     /// One GEN request. `keys` are the sampling keys, each with a leading space.
     bool request(const std::string& keys, long long max_new, const std::vector<int64_t>& ids, Done& d);
     bool slot_request(const std::string& keys, long long max_new, const std::vector<int64_t>& ids, Done& d);
+    /// Submit a batch of distinct slots and collect their admission and window timings.
+    bool batch_request(const std::string& keys, long long max_new, const std::vector<std::vector<int64_t>>& prompts,
+                       std::vector<SlotResult>& slots, std::string& err);
 
     /// Sends one command line and collects the reply lines up to and including the first that starts with
     /// `end_prefix`. False (with `err`) on an ERR line or when the engine exits first.
@@ -49,7 +62,7 @@ public:
 private:
     bool write_all(const std::string& s);
     bool read_line(std::string& line);
-    void reap();
+    int reap();
     void finish_reap();
     basalt::platform::PipedChild child_;
     std::string buf_, log_path_;
@@ -62,11 +75,21 @@ int engine_plan(const std::string& engine_bin, const std::vector<std::string>& a
                 std::string& answer);
 /// A string field of the plan's answer; empty without it.
 std::string plan_field(const std::string& plan_answer, const std::string& name);
+
+/// Whether the plan answer's "kv" object lists `format` among the model's supported --kv formats (false: it does not, or the
+/// model takes no --kv).
+bool plan_takes_kv(const std::string& plan_answer, const std::string& format);
+/// The --kv a community run passes: int8 where the model offers it and does not mark it experimental, else the format its
+/// registry entry names. Empty: the model's default.
+std::string plan_community_kv(const std::string& plan_answer);
 /// `dir`/<arch> when the model has its own fixtures there, else `dir`.
 std::string fixtures_for(const std::string& dir, const std::string& plan_answer);
 /// Why fixtures whose largest token id is `max_id` cannot run on a model of `n_vocab` tokens (the engine's INFO
 /// logit_bias): they were made with another tokenizer. Empty when they fit, or when the vocabulary is unknown (0).
 std::string fixture_vocab_refusal(int64_t max_id, int64_t n_vocab, const std::string& dir);
+/// The executable named `name` beside the program (`self`, its own path) when there is one, else `built`, where
+/// the build wrote it: an unpacked release keeps its programs beside each other.
+std::string default_beside(const std::string& self, const std::string& name, const std::string& built);
 /// The engine a benchmark program starts without --engine: the `basalt` executable beside the program (`self`, its
 /// own path) when there is one, else `built`, where the build wrote it.
 std::string default_engine(const std::string& self, const std::string& built);
@@ -88,7 +111,7 @@ void set_arg(std::vector<std::string>& args, const std::string& flag, const std:
 bool has_arg(const std::vector<std::string>& args, const std::string& flag);
 std::string arg_value(const std::vector<std::string>& args, const std::string& flag);
 /// FLAG [VALUE] words added to `args`: a flag already there takes the new value, else both are appended; a flag whose
-/// every value the engine keeps (`--exp`, `--control-vector`, `--image`, ...) is appended each time.
+/// every value the engine keeps (`--exp`, `--image`, ...) is appended each time.
 void merge_args(std::vector<std::string>& args, const std::vector<std::string>& add);
 
 /// The engine's own error lines from its log, else the last few lines.

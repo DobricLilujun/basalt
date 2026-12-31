@@ -1,4 +1,5 @@
 #pragma once
+#include "basalt/kernels/ptx_async.cuh"
 // Grouped expert stage functions at 2304 x 1152 that stream the weights through shared memory. NVFP4 gate/up (type 40) sums
 // exact int32 sub-block dots on mma.m16n8k16.s32.s8.s8.s32 in row_dot_sub8's tree order (v1's bits at every row count).
 // MXFP8 (type 46) and NVFP4 down sum each 32-value block on two mma.m16n8k16.f32.f16.f16.f32 from zero on exact f16 forms
@@ -49,20 +50,18 @@ template<int TY, int K, bool GU, int CT>
 constexpr size_t kNvSmemBytes = (size_t) kNvStages<GU> * kNvTileBytes<TY, K> + (size_t) 8 * CT * kNvSubRows * 9 * 4;
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-__device__ __forceinline__ unsigned gu_su(const void* p) { return (unsigned) __cvta_generic_to_shared(p); }
+__device__ __forceinline__ unsigned gu_su(const void* p) { return basalt::kernels::ptx::smem_u32(p); }
 __device__ __forceinline__ void gu_mb_wait(unsigned long long* b, unsigned phase) {
-    asm volatile("{\n.reg .pred d;\nw_%=:\nmbarrier.try_wait.parity.shared::cta.b64 d, [%0], %1, %2;\n@d bra e_%=;\nbra w_%=;\ne_%=:\n}\n"
-                 ::"r"(gu_su(b)), "r"(phase), "r"(0x989680u) : "memory");
+    basalt::kernels::ptx::mbarrier_wait(b, phase);
 }
 // thread 0: `bytes` from `src` into `dst`, completing on `bar`
 __device__ __forceinline__ void tile_load(uint8_t* dst, unsigned long long* bar, const uint8_t* src, unsigned bytes) {
-    asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(gu_su(bar)), "r"(bytes) : "memory");
-    asm volatile("cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];"
-                 ::"r"(gu_su(dst)), "l"(src), "r"(bytes), "r"(gu_su(bar)) : "memory");
+    basalt::kernels::ptx::mbarrier_arrive_expect_tx(bar, bytes);
+    basalt::kernels::ptx::bulk_g2s(dst, src, bytes, bar);
 }
 // thread 0: `bytes` from `src` into L2
 __device__ __forceinline__ void tile_prefetch(const uint8_t* src, unsigned bytes) {
-    asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(src), "r"(bytes) : "memory");
+    basalt::kernels::ptx::bulk_prefetch_l2(src, bytes);
 }
 #endif
 
@@ -136,10 +135,7 @@ struct MxCols {
     uint32_t b[CT][kMxSteps<K>][4];
     float d0[CT][kMxSteps<K>], d1[CT][kMxSteps<K>];
 };
-__device__ __forceinline__ uint32_t s8x2_half2(uint32_t w) {
-    const __half2 h = __halves2half2(__short2half_rn((short) (int8_t) (w & 0xFFu)), __short2half_rn((short) (int8_t) (w >> 8)));
-    return *reinterpret_cast<const uint32_t*>(&h);
-}
+using mxmma::s8x2_half2;
 template<int TY, int K, bool GU, int CT>
 __device__ __forceinline__ void mx_cols_load(MxCols<K, CT>& x, const block_q8_1* __restrict__ xq, const int32_t* __restrict__ ent, int e,
                                              int ne, int wp, int g, int t) {
@@ -174,16 +170,8 @@ __device__ __forceinline__ void mx_cols_load(MxCols<K, CT>& x, const block_q8_1*
 }
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-__device__ __forceinline__ void mma_f16_k16(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1, const float (&c)[4]) {
-    asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%11,%12,%13};\n"
-        : "=f"(d[0]), "=f"(d[1]), "=f"(d[2]), "=f"(d[3])
-        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "f"(c[0]), "f"(c[1]), "f"(c[2]), "f"(c[3]));
-}
-// two E4M3 codes (the low 16 bits) as an f16 pair, exactly
-__device__ __forceinline__ uint32_t e4m3x2_half2(uint32_t w) {
-    const __half2_raw h = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (w & 0xFFFFu), __NV_E4M3);
-    return *reinterpret_cast<const uint32_t*>(&h);
-}
+using mxmma::mma_f16_k16;
+using mxmma::e4m3x2_half2;
 // two E2M1 codes (the low byte, the first in its low nibble) as an f16 pair, exactly
 // (an f16 E2M1 value has a zero low byte: the high byte of magnitude m comes from a table, the sign from bit 3)
 __device__ __forceinline__ uint32_t e2m1x2_half2(uint32_t w) {
@@ -390,6 +378,8 @@ __device__ __forceinline__ void expert_stream_stage(int block, int blocks, int t
                 }
             }
         }
+        // Order each warp's shared reads before thread zero issues the next bulk copy.
+        asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
         __syncthreads();   // the sums are in, and every warp is done with the tile
         if (tid == 0 && i + NS < i1) request(i + NS, k % NS);   // the tile's slot takes the item NS on
         for (int idx = tid; idx < ne * kNvSubRows; idx += 256) {
