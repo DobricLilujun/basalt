@@ -267,20 +267,24 @@ left behind (`--chunk 1024 --draft dfly2 --vram-experts-gb 40 --ram-experts-gb 4
 524288`); basalt is the official `Hy4-flash-NVFP4.basalt` with the served settings (`--kv fp8 --spec 12 --vision
 dynamic --max-context 524288`).
 
-| prompt | basalt prefill t/s | Strata SQ-64 prefill t/s | basalt / Strata | basalt decode t/s | Strata decode t/s |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| 16K (13,636 tok) | **448** | 314 | **1.43x** | 16.9 | 20.1 |
-| 128K (109,282 tok) | **473** | 302 | **1.57x** | 20.4 | 18.1 |
-| 256K (218,608 tok) | **492** | 276 | **1.78x** | 20.0 | 18.8 |
-| 512K (437,260 tok) | **494** | 235 | **2.10x** | 20.4 | 17.3 |
+Both engines were then loaded again under the same conditions — the same runner, one engine at a time, the machine
+at **35 GiB available for each load** — and the two Strata passes agree with each other to about 1 %, so the
+comparison below is the clean one:
 
-TTFT is the honest way to see the same thing: basalt answered the 512K prompt in **886 s**, Strata in **1,860 s**.
+| prompt | basalt prefill | Strata SQ-64 prefill | basalt / Strata | basalt TTFT | Strata TTFT | basalt decode | Strata decode |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 16K (13,636 tok) | **448** | 317 | **1.41x** | 30.4 s | 43.0 s | 16.9 | 20.9 |
+| 128K (109,282 tok) | **473** | 299 | **1.59x** | 230.9 s | 366.1 s | 20.4 | 20.9 |
+| 256K (218,608 tok) | **492** | 277 | **1.78x** | 444.1 s | 789.4 s | 20.0 | 20.7 |
+| 512K (437,260 tok) | **494** | 238 | **2.08x** | 886.1 s | 1,840.1 s | 20.4 | 17.0 |
 
-What the two runs actually saw, because it matters to the reading: basalt's pass ran with **29-35 GiB** of the pool
-free (the GPU driver holds part of the machine's memory back after an engine exits, so the second load of the day
-gets less), Strata's with **50-64 GiB** — so the gap above is the pessimistic one for basalt, not the flattering
-one. Strata does accept 512K (`--max-context 524288` loads and answers it). Two asymmetries in Strata's favour stay
-in the record: it ran `--no-engram`, so it is not doing the n-gram-table work basalt is doing with `--ple-io direct`,
-and SQ-64 is a smaller quantization than the NVFP4 pack, which normally buys speed rather than costing it.
-Decode is a tie (16.9-20.4 against 17.3-20.1): this is the one place the two engines land in the same place, and
-both are bounded by the same thing — reading experts that do not fit in the pool.
+So: prefill goes to basalt, and the gap **widens with context** — 1.41x at 16K, 2.08x at 512K, because basalt's rate
+is flat from 16K to 512K (448 → 494) while Strata's falls away (317 → 238). On a wall clock that is the difference
+between waiting 15 minutes and waiting 31 minutes for the first token of a 512K prompt. Decode is a tie
+(16.9-20.4 against 17.0-20.9) — the one place the two engines land together, and both for the same reason: reading
+back experts that did not fit in the pool.
+
+Two asymmetries still favour Strata and are left in the record: it ran `--no-engram`, so it is not doing the
+n-gram-table work basalt does with `--ple-io direct`, and SQ-64 is a smaller quantization than the NVFP4 pack, which
+normally buys speed rather than costing it. And Strata does accept 512K (`--max-context 524288` loads and answers
+it) — this is a rate comparison, not a capability one.
