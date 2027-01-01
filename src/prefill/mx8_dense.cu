@@ -120,12 +120,39 @@ __device__ __forceinline__ void quad_transpose(unsigned (&w)[4], int q) {
 // moe_mxfp8's mma: byte `bid` of each thread's scale word scales k32 step bid
 __device__ __forceinline__ void mma_mx(float (&c)[4], const unsigned (&a)[4], unsigned b0, unsigned b1, unsigned sfa,
                                        unsigned sfb, unsigned short bid) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 1200
+    // sm_110 has no block-scaled warp MMA: the plain m16n8k32 e4m3 MMA, with the same UE8M0 scales (byte `bid` of
+    // each thread's scale word) applied in FP32, is the identical dot product.
+    float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+    asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
+                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                 : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+    const int lane = threadIdx.x & 31;
+    const int g = lane >> 2, t = lane & 3;
+    auto ue8m0 = [](unsigned byte_val) -> float {
+        // 0 is 2^-127 and 255 is not a scale: the block-scaled instruction yields NaN there, so the substitution has
+        // to propagate NaN too, or a corrupt scale passes quietly here and fails loudly on the hardware path.
+        return byte_val == 0u ? __uint_as_float(0x00400000u)
+                              : (byte_val == 0xFFu ? __uint_as_float(0x7FC00000u) : __uint_as_float(byte_val << 23));
+    };
+    const int sh = (int) bid * 8;
+    const unsigned ba0 = (__shfl_sync(0xffffffffu, sfa, (g << 2) | 0) >> sh) & 0xFFu;
+    const unsigned ba1 = (__shfl_sync(0xffffffffu, sfa, (g << 2) | 1) >> sh) & 0xFFu;
+    const unsigned bb0 = (__shfl_sync(0xffffffffu, sfb, (2 * t) << 2) >> sh) & 0xFFu;
+    const unsigned bb1 = (__shfl_sync(0xffffffffu, sfb, (2 * t + 1) << 2) >> sh) & 0xFFu;
+    mxfp8::acc_scaled(c[0], d0, ue8m0(ba0), ue8m0(bb0), ba0, bb0);
+    mxfp8::acc_scaled(c[1], d1, ue8m0(ba0), ue8m0(bb1), ba0, bb1);
+    mxfp8::acc_scaled(c[2], d2, ue8m0(ba1), ue8m0(bb0), ba1, bb0);
+    mxfp8::acc_scaled(c[3], d3, ue8m0(ba1), ue8m0(bb1), ba1, bb1);
+#else
     constexpr unsigned short tid = 0;
     asm volatile("mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
                  "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, {%10}, {%11,%12}, {%13}, {%14,%15};\n"
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(sfa), "h"(bid), "h"(tid), "r"(sfb),
                    "h"(bid), "h"(tid));
+#endif
 }
 // the TMA 128-byte swizzle of a [rows][128] tile
 __device__ __forceinline__ int sw(int row, int byte) { return row * BK + (byte ^ ((row & 7) << 4)); }
@@ -716,5 +743,23 @@ void dense_swiglu_mxfp8(const void* w_gate_up, int64_t n_ff, int64_t cols, const
     uint8_t* scales = static_cast<uint8_t*>(out_mxfp8) + scale_off(tokens, n_ff);
     launch<Tile, false, false, true>(&out, 1, cols, act, tokens, false, 0.0f, scales, stream);
 }
+
+namespace {
+// The extreme-scale regression probe for acc_scaled (mxfp8_scale.cuh): the same tuples mx8_dense_test derives
+// expectations for on the host. The scale pairs are byte values, decoded exactly as the substitution sites do.
+__device__ __forceinline__ float scale_byte(unsigned e) {
+    return e == 0u ? __uint_as_float(0x00400000u)
+                   : (e == 0xFFu ? __uint_as_float(0x7FC00000u) : __uint_as_float(e << 23));
+}
+__global__ void scale_extremes_probe(float* out) {
+    float a = 0.0f; acc_scaled(a, 0.5f, scale_byte(207), scale_byte(175), 207, 175); out[0] = a;  // 2^80 x 2^48 alone is inf
+    float b = 0.0f; acc_scaled(b, 0.0f, scale_byte(254), scale_byte(254), 254, 254); out[1] = b;  // zero dot, product is inf
+    float c = 0.0f; acc_scaled(c, 3.25f, scale_byte(167), scale_byte(97), 167, 97); out[2] = c;   // normal range
+    float d = 0.0f; acc_scaled(d, 7.0f, scale_byte(0), scale_byte(254), 0, 254); out[3] = d;      // byte 0 is 2^-127
+    float e = 0.0f; acc_scaled(e, 0.0f, scale_byte(255), scale_byte(100), 255, 100); out[4] = e;  // 255 is NaN, as the MMA
+}
+}  // namespace
+
+void probe_scale_extremes(float* out, void* stream) { scale_extremes_probe<<<1, 1, 0, (cudaStream_t) stream>>>(out); }
 
 }  // namespace basalt::prefill::mxfp8

@@ -8,6 +8,7 @@
 #include "stq_dense_internal.cuh"
 #include "stq_prompt_internal.cuh"
 
+#include "basalt/prefill/mxfp8_scale.cuh"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/throw.hpp"
 
@@ -54,6 +55,32 @@ __device__ __forceinline__ int sw128(int row, int byte) { return row * kMxBK + (
 template<int ScaleByteA, int ScaleByteB = ScaleByteA>
 __device__ __forceinline__ void mma_mxfp8(float* c, const unsigned* a, unsigned b0, unsigned b1, unsigned sfa,
                                           unsigned sfb) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 1200
+    // sm_110 has no block-scaled warp MMA: the plain m16n8k32 e4m3 MMA, with the same UE8M0 scales (the byte the
+    // template names of each thread's scale word) applied in FP32, is the identical dot product.
+    float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+    asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
+                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                 : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+    const int lane = threadIdx.x & 31;
+    const int g = lane >> 2, t = lane & 3;
+    auto ue8m0 = [](unsigned byte_val) -> float {
+        // 0 is 2^-127 and 255 is not a scale: the block-scaled instruction yields NaN there, so the substitution has
+        // to propagate NaN too, or a corrupt scale passes quietly here and fails loudly on the hardware path.
+        return byte_val == 0u ? __uint_as_float(0x00400000u)
+                              : (byte_val == 0xFFu ? __uint_as_float(0x7FC00000u) : __uint_as_float(byte_val << 23));
+    };
+    constexpr int sha = ScaleByteA * 8, shb = ScaleByteB * 8;
+    const unsigned ba0 = (__shfl_sync(0xffffffffu, sfa, (g << 2) | 0) >> sha) & 0xFFu;
+    const unsigned ba1 = (__shfl_sync(0xffffffffu, sfa, (g << 2) | 1) >> sha) & 0xFFu;
+    const unsigned bb0 = (__shfl_sync(0xffffffffu, sfb, (2 * t) << 2) >> shb) & 0xFFu;
+    const unsigned bb1 = (__shfl_sync(0xffffffffu, sfb, (2 * t + 1) << 2) >> shb) & 0xFFu;
+    basalt::prefill::mxfp8::acc_scaled(c[0], d0, ue8m0(ba0), ue8m0(bb0), ba0, bb0);
+    basalt::prefill::mxfp8::acc_scaled(c[1], d1, ue8m0(ba0), ue8m0(bb1), ba0, bb1);
+    basalt::prefill::mxfp8::acc_scaled(c[2], d2, ue8m0(ba1), ue8m0(bb0), ba1, bb0);
+    basalt::prefill::mxfp8::acc_scaled(c[3], d3, ue8m0(ba1), ue8m0(bb1), ba1, bb1);
+#else
     constexpr unsigned short kAid = (unsigned short) ScaleByteA, kBid = (unsigned short) ScaleByteB;
     constexpr unsigned short kTid = 0;
     asm volatile("mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
@@ -61,6 +88,7 @@ __device__ __forceinline__ void mma_mxfp8(float* c, const unsigned* a, unsigned 
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1),
                    "r"(sfa), "h"(kAid), "h"(kTid), "r"(sfb), "h"(kBid), "h"(kTid));
+#endif
 }
 
 __device__ __forceinline__ void ue8m0_from_amax(float amax, uint8_t& sb, float& inv) {

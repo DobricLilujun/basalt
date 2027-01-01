@@ -38,4 +38,60 @@ __device__ __forceinline__ void put_block(float v, void* planes, size_t col, int
     if ((col & 31) == 0) dst[scale_off(rows, width) + col / 32] = code;
 }
 
+
+/// Add one dot product into `acc` under one pair of UE8M0 scale factors (`ea`/`eb` are the exponent bytes, `sa`/`sb`
+/// the floats decoded from them). Where the combined power of two is an FP32 number the product is taken exactly as
+/// it was; where it is not, the dot is scaled by the two powers one at a time. Scaling by a power of two is exact
+/// whenever the result is representable, and the combined exponent only overflows FP32 when both scales are at
+/// least 2, so the two-step path keeps the same bits everywhere the single product was finite and yields the finite
+/// result where that product overflowed on its own (a 2^80 and a 2^48 scale jointly fit 2^127 of room, and a zero
+/// dot stays zero rather than becoming 0 * inf).
+__device__ __forceinline__ void acc_scaled(float& acc, float d, float sa, float sb, unsigned ea, unsigned eb) {
+    // 255 is not a scale (NaN, as the block-scaled instruction returns) and 0 is 2^-127; the byte-sum test below is
+    // `biased exponent >= 255`, and the byte 0 enters it as 1.
+    if (ea == 0xFFu || eb == 0xFFu || (int) (ea == 0u ? 1u : ea) + (int) (eb == 0u ? 1u : eb) < 382) {
+        acc += d * (sa * sb);
+        return;
+    }
+    acc += (d * (ea <= eb ? sa : sb)) * (ea <= eb ? sb : sa);
+}
+
+
+// A card without a block-scaled warp MMA: the e4m3 x e4m3 product is the identical dot product (each 32-element
+// block's sum scaled once, as the block-scaled instruction scales it in its epilogue). There is no e4m3 x e2m1
+// product here, so asking for one is a compile error rather than a wrong number.
+// 0xFF is not a scale: the block-scaled instruction yields NaN there, so this propagates NaN too rather than turning
+// a corrupt scale into a silent zero.
+template <int KS>
+__device__ __forceinline__ void mma_e4m3_sm110(float* c, const unsigned* a, unsigned b0, unsigned b1, unsigned sfa,
+                                               unsigned sfb) {
+    float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+    asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
+                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                 : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+    const int lane = threadIdx.x & 31;
+    const int g = lane >> 2, t = lane & 3;
+    auto byte_at = [](unsigned w) { return (w >> (KS * 8)) & 0xFFu; };
+    auto ue8m0 = [](unsigned e) -> float {
+        return e == 0u ? __uint_as_float(0x00400000u)
+                       : (e == 0xFFu ? __uint_as_float(0x7FC00000u) : __uint_as_float(e << 23));
+    };
+    const unsigned ba0 = byte_at(__shfl_sync(0xffffffffu, sfa, (g << 2) | 0));
+    const unsigned ba1 = byte_at(__shfl_sync(0xffffffffu, sfa, (g << 2) | 1));
+    const unsigned bb0 = byte_at(__shfl_sync(0xffffffffu, sfb, (2 * t) << 2));
+    const unsigned bb1 = byte_at(__shfl_sync(0xffffffffu, sfb, (2 * t + 1) << 2));
+    acc_scaled(c[0], d0, ue8m0(ba0), ue8m0(bb0), ba0, bb0);
+    acc_scaled(c[1], d1, ue8m0(ba0), ue8m0(bb1), ba0, bb1);
+    acc_scaled(c[2], d2, ue8m0(ba1), ue8m0(bb0), ba1, bb0);
+    acc_scaled(c[3], d3, ue8m0(ba1), ue8m0(bb1), ba1, bb1);
+}
+
+template <int KS, bool BF4>
+__device__ __forceinline__ void mma_sm110(float* c, const unsigned* a, unsigned b0, unsigned b1, unsigned sfa,
+                                          unsigned sfb) {
+    static_assert(!BF4, "no e2m1 block-scaled product on this capability: this build must never ask for one");
+    mma_e4m3_sm110<KS>(c, a, b0, b1, sfa, sfb);
+}
+
 }  // namespace basalt::prefill::mxfp8

@@ -793,6 +793,42 @@ int run_swiglu_tests(bool bench_full) {
 
 }  // namespace
 
+// Extreme scales under the FP32 UE8M0 application: the device probe's tuples, with the expected bits derived here.
+int run_scale_extreme_tests(bool bench_full) {
+    if (bench_full) return 0;
+    float* d = nullptr;
+    if (cudaMalloc(&d, 5 * sizeof(float)) != cudaSuccess) {
+        std::printf("FAIL   scale extremes: no device memory\n");
+        return 1;
+    }
+    mx::probe_scale_extremes(d, nullptr);
+    float h[5];
+    const bool ran = cudaDeviceSynchronize() == cudaSuccess &&
+                     cudaMemcpy(h, d, sizeof h, cudaMemcpyDeviceToHost) == cudaSuccess;
+    cudaFree(d);
+    if (!ran) { std::printf("FAIL   scale extremes: the probe did not run\n"); return 1; }
+    auto bits = [](float f) { uint32_t u; std::memcpy(&u, &f, 4); return u; };
+    int fails = 0;
+    struct Case { const char* what; float got; float want; };
+    const Case cases[] = {
+        {"0.5 x 2^80 x 2^48 (the scale product alone is inf)", h[0], std::ldexp(1.0f, 127)},
+        {"zero dot under 2^127 x 2^127 (was 0 * inf)", h[1], 0.0f},
+        {"3.25 x 2^40 x 2^-30 (normal range, single multiply)", h[2], 3328.0f},
+        {"7 x 2^-127 x 2^127 (byte-0 scale)", h[3], 7.0f},
+    };
+    for (const Case& c : cases) {
+        if (bits(c.got) != bits(c.want)) {
+            std::printf("FAIL   scale extremes: %s: got %.6g, want %.6g\n", c.what, c.got, c.want);
+            ++fails;
+        } else {
+            std::printf("ok     scale extremes: %s\n", c.what);
+        }
+    }
+    if (!std::isnan(h[4])) { std::printf("FAIL   scale extremes: the 255 scale did not give NaN\n"); ++fails; }
+    else std::printf("ok     scale extremes: the 255 scale gives NaN, as the MMA does\n");
+    return fails;
+}
+
 int main(int argc, char** argv) {
     int ndev = 0;
     if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0) {
@@ -801,7 +837,8 @@ int main(int argc, char** argv) {
     }
     const bool bench_full = argc > 1 && std::string(argv[1]) == "--bench";
     const int fails =
-        run(bench_full) + run_relu2_tests(bench_full) + run_paired_tests(bench_full) + run_swiglu_tests(bench_full);
+        run(bench_full) + run_relu2_tests(bench_full) + run_paired_tests(bench_full) + run_swiglu_tests(bench_full) +
+        run_scale_extreme_tests(bench_full);
     if (!bench_full) std::printf("mx8_dense_test: %s\n", fails == 0 ? "all bitwise equal" : "FAILED");
     return fails == 0 ? 0 : 1;
 }

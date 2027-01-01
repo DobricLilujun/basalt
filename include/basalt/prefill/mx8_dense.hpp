@@ -70,4 +70,9 @@ bool dense_swiglu_fits(int64_t cols, const void* w_gate_up, int64_t n_ff, const 
 void dense_swiglu_mxfp8(const void* w_gate_up, int64_t n_ff, int64_t cols, const void* act, int64_t tokens,
                         void* out_mxfp8, void* stream);
 
+/// Extreme-scale regression probe for the FP32 UE8M0 application (`acc_scaled` in mxfp8_scale.cuh): launches a
+/// one-thread kernel writing five FP32 results (20 bytes) to `out` on `stream`; the caller compares them against
+/// host-computed bits. The pairs cover the combined scale overflowing FP32 while the product stays finite, a zero
+/// dot under such scales, a normal-range pair, the byte-0 (2^-127) scale, and the 255 scale (NaN, as the MMA).
+void probe_scale_extremes(float* out, void* stream);
 }  // namespace basalt::prefill::mxfp8
